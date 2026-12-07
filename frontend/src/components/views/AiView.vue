@@ -104,8 +104,14 @@
                       class="recommend-card"
                       @tap="openCardPost(card.postId)"
                     >
-                      <view v-if="cardPost(card.postId)" class="recommend-art">
-                        <LookArtwork :look="cardPost(card.postId)?.look || s.currentLook" variant="mini" />
+                      <view class="recommend-art">
+                        <image
+                          v-if="cardCover(card.postId)"
+                          class="recommend-cover"
+                          :src="cardCover(card.postId)"
+                          mode="aspectFill"
+                        />
+                        <text v-else class="recommend-cover-empty">暂无封面</text>
                       </view>
                       <view class="recommend-info">
                         <view class="recommend-topline">
@@ -214,7 +220,6 @@
 
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import LookArtwork from '../LookArtwork.vue'
 import { useAppStore } from '../../composables/useAppStore'
 
 const app = useAppStore()
@@ -276,6 +281,11 @@ async function openCardPost(postId: string) {
 
 function cardPost(postId: string) {
   return app.getPost(postId)
+}
+
+function cardCover(postId: string) {
+  const post = cardPost(postId)
+  return post?.coverUrl || post?.images?.[0]
 }
 
 function tryOnCard(postId: string) {
@@ -780,9 +790,27 @@ function formatDate(timestamp: number) {
 }
 
 .recommend-art {
+  position: relative;
   width: 82px;
   flex: none;
   min-height: 152px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #f2e8dc;
+}
+
+.recommend-cover {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.recommend-cover-empty {
+  font-size: 11px;
+  color: #775b47;
 }
 
 .recommend-info {

@@ -5,11 +5,12 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile, status
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from ..community_index import public_works, sync_posts
 from ..config import settings
 from ..db import get_db
 from ..deps import get_current_user, get_optional_user
@@ -365,6 +366,7 @@ def get_look(look_id: int, current: User = Depends(get_current_user), db: Sessio
 def update_look(
     look_id: int,
     payload: LookCreateRequest,
+    background: BackgroundTasks,
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -376,7 +378,11 @@ def update_look(
     look.shape = payload.shape
     if payload.nails is not None:
         look.nails = payload.nails
+    posts = public_works(db).filter(Post.look_id == look.id).all()
+    for post, _ in posts:
+        post.embedding_status, post.indexed_at = "pending", None
     db.commit()
+    background.add_task(sync_posts, *(post.id for post, _ in posts))
     db.refresh(look)
     return look_public(look)
 
@@ -429,6 +435,7 @@ def get_post(post_id: int, viewer: User | None = Depends(get_optional_user), db:
 @router.post("/posts", status_code=status.HTTP_201_CREATED)
 def create_post(
     payload: PostCreateRequest,
+    background: BackgroundTasks,
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -465,6 +472,7 @@ def create_post(
     db.add(post)
     db.commit()
     db.refresh(post)
+    background.add_task(sync_posts, post.id)
     return _post_payload(db, post, current)
 
 

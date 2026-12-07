@@ -18,6 +18,7 @@ from ..ai_tryon_service import (
     run_ai_tryon_job,
     save_input_image,
 )
+from ..community_index import sync_posts
 from ..config import settings
 from ..db import get_db
 from ..deps import get_current_user
@@ -195,6 +196,7 @@ def save_ai_tryon_result(
 def publish_ai_tryon_result(
     job_id: int,
     payload: AiTryonPublishRequest,
+    background: BackgroundTasks,
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -218,6 +220,7 @@ def publish_ai_tryon_result(
     db.add(post)
     db.commit()
     db.refresh(post)
+    background.add_task(sync_posts, post.id)
     return {
         "ok": True,
         "post": post_public(post, current, look, liked=False, favorited=False, comments=0),

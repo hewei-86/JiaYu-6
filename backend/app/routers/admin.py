@@ -3,10 +3,11 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from .. import community_index
 from ..config import settings
 from ..db import get_db
 from ..deps import client_meta, get_current_admin
@@ -393,6 +394,7 @@ def patch_post(
     post_id: int,
     payload: AdminPostPatch,
     request: Request,
+    background: BackgroundTasks,
     admin: AdminUser = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
@@ -419,6 +421,8 @@ def patch_post(
         after={"status": post.status, "featured": post.featured},
     )
     db.commit()
+    if payload.status is not None:
+        background.add_task(community_index.sync_posts, post_id)
     return {"ok": True, "id": post.id, "status": post.status, "featured": post.featured,
             "embedding_status": post.embedding_status}
 
@@ -535,6 +539,7 @@ def patch_report(
     report_id: int,
     payload: AdminReportPatch,
     request: Request,
+    background: BackgroundTasks,
     admin: AdminUser = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
@@ -561,6 +566,8 @@ def patch_report(
     _audit(db, admin, request, "report.update", "report", report.id, before=before,
            after={"status": report.status, "note": payload.note.strip(), "hide_target": payload.hide_target})
     db.commit()
+    if payload.hide_target and isinstance(target, Post):
+        background.add_task(community_index.sync_posts, target.id)
     return {"ok": True, "id": report.id, "status": report.status}
 
 
@@ -631,14 +638,17 @@ def rebuild_index(
     admin: AdminUser = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    posts = db.query(Post).filter(Post.status == "published").all()
+    if not community_index.enabled():
+        raise HTTPException(503, "请先配置并启用社区向量检索")
+    try:
+        indexed, failed = community_index.rebuild_public_index(db)
+    except community_index.INDEX_ERRORS:
+        raise HTTPException(503, "无法连接社区向量索引，请稍后重试") from None
     now = datetime.utcnow()
-    for post in posts:
-        post.embedding_status = "indexed"
-        post.indexed_at = now
-    _audit(db, admin, request, "index.rebuild", "index", "community_posts", after={"count": len(posts)})
+    _audit(db, admin, request, "index.rebuild", "index", "community_posts",
+           after={"count": indexed, "failed": failed})
     db.commit()
-    return {"ok": True, "indexed": len(posts), "indexed_at": iso(now), "mode": "local-demo"}
+    return {"ok": failed == 0, "indexed": indexed, "failed": failed, "indexed_at": iso(now), "mode": "qdrant"}
 
 
 @router.get("/audit-logs")

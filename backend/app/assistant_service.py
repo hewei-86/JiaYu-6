@@ -10,6 +10,7 @@ from langchain.tools import tool
 from sqlalchemy.orm import Session
 
 from .config import settings
+from .community_index import public_works, semantic_ranks
 from .models import AssistantMessage, AssistantThread, Look, Post
 from .schemas import AssistantMessageRequest
 from .serializers import iso
@@ -130,6 +131,13 @@ def choose_works(rows, history, query):
         candidates = [row for row in rows if row[0].id not in previous] or [
             row for row in rows if row[0].id != similar_to
         ]
+        if _matches(preferences, "no_glitter"):
+            candidates = [
+                (post, look) for post, look in candidates
+                if not any(word in f"{post.title} {post.tags} {look.nails}"
+                           for word in ("glitter", "亮片", "碎钻"))
+            ]
+        semantic = semantic_ranks(preferences, candidates)
 
         def rank(row):
             post, look = row
@@ -137,7 +145,7 @@ def choose_works(rows, history, query):
             if any(word in preferences for word in ("淡", "浅色", "浅一点")):
                 if any(word in f"{post.title} {look.name} {post.caption}" for word in ("淡", "浅", "裸", "奶白")):
                     score += 5
-            return score
+            return score + (6 / semantic[post.id] ** 0.5 if post.id in semantic else 0)
 
         return [post.id for post, _ in sorted(candidates, key=rank, reverse=True)[:3]]
 
@@ -230,12 +238,7 @@ def create_reply(db: Session, thread: AssistantThread, body: AssistantMessageReq
     user_message = AssistantMessage(thread_id=thread.id, role="user", content=query)
     db.add(user_message)
 
-    rows = (
-        db.query(Post, Look)
-        .join(Look, Post.look_id == Look.id)
-        .filter(Post.status == "published", Post.visibility == "public")
-        .all()
-    )
+    rows = public_works(db).all()
     chosen = choose_works(rows, history, query)
 
     cards = [

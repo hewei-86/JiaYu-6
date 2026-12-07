@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     qwen_api_key: SecretStr = SecretStr("")
     qwen_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     qwen_model: str = "qwen3.8-max"
+    community_vector_enabled: bool = False
+    community_embedding_model: str = "text-embedding-v4"
+    community_embedding_dimensions: int = 1024
+    qdrant_url: str = ""
     jimeng_api_key: str = ""
     jimeng_base_url: str = "https://ark.cn-beijing.volces.com/api/v3"
     jimeng_model: str = "doubao-seedream-4-0-20260415"

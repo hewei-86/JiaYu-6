@@ -267,7 +267,7 @@ def seed_database(db: Session) -> None:
                 like_count=likes,
                 comment_count=0,
                 favorite_count=max(20, likes // 6),
-                embedding_status="indexed" if i < 6 else "pending",
+                embedding_status="pending",
                 indexed_at=now - timedelta(hours=2) if i < 6 else None,
                 created_at=now - timedelta(days=i),
             )

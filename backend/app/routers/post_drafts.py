@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
+from ..community_index import sync_posts
 from ..config import settings
 from ..db import get_db
 from ..deps import get_current_user
@@ -152,6 +153,7 @@ def delete_post_draft(
 @router.post("/post-drafts/{draft_id}/publish", status_code=status.HTTP_201_CREATED)
 def publish_post_draft(
     draft_id: int,
+    background: BackgroundTasks,
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -194,4 +196,5 @@ def publish_post_draft(
     db.delete(draft)
     db.commit()
     db.refresh(post)
+    background.add_task(sync_posts, post.id)
     return {"ok": True, "post": _post_payload(db, post, current), "draft_id": draft_id}

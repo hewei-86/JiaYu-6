@@ -602,14 +602,14 @@
           <div><dt>会员试戴余额</dt><dd>{{ reviewData.member_remaining }} 次</dd></div>
           <div><dt>有效期至</dt><dd>{{ formatDateTime(reviewData.expires_at) }}</dd></div>
         </dl>
-        <h4>最近 10 笔模拟订单</h4>
+        <h4>最近 10 笔会员订单</h4>
         <ul v-if="reviewData.orders.length" class="review-orders">
           <li v-for="order in reviewData.orders" :key="order.id">
             <strong>{{ order.paid_at ? '模拟已支付' : '待模拟支付' }}</strong>
             <span>¥{{ (order.price_cents / 100).toFixed(2) }} · {{ formatDateTime(order.created_at) }}</span>
           </li>
         </ul>
-        <p v-else class="cell-muted">暂无模拟订单。</p>
+        <p v-else class="cell-muted">暂无会员订单。</p>
       </template>
       <template v-else-if="reviewData">
         <p v-if="review.kind === 'reports'" class="review-reason"><strong>举报原因</strong> {{ review.item.reason }}</p>
@@ -1122,7 +1122,9 @@ async function rebuildIndex() {
   rebuilding.value = true
   try {
     const result = await request('/admin/index/rebuild', { method: 'POST' })
-    showToast(`索引已重建：${result.indexed} 条作品`)
+    showToast(result.failed
+      ? `索引已写入 ${result.indexed} 条，失败 ${result.failed} 条，可重建重试`
+      : `索引已重建：${result.indexed} 条作品`)
     await loadOverview()
   } catch (error) {
     handleError(error)

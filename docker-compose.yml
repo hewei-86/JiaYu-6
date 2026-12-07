@@ -49,6 +49,9 @@ services:
     environment:
       DATABASE_URL: mysql+pymysql://${MYSQL_USER:-nailtale}:${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in the deployment env file}@mysql:3306/${MYSQL_DATABASE:-nailtale}?charset=utf8mb4
       QDRANT_URL: http://qdrant:6333
+      COMMUNITY_VECTOR_ENABLED: ${COMMUNITY_VECTOR_ENABLED:-false}
+      COMMUNITY_EMBEDDING_MODEL: ${COMMUNITY_EMBEDDING_MODEL:-text-embedding-v4}
+      COMMUNITY_EMBEDDING_DIMENSIONS: ${COMMUNITY_EMBEDDING_DIMENSIONS:-1024}
       REDIS_URL: redis://redis:6379/0
       ENVIRONMENT: production
       SPUG_SMS_URL: ${SPUG_SMS_URL:-}
