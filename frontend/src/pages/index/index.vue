@@ -14,7 +14,7 @@
       <PostDetailView v-if="s.postDetailId" />
       <PublishSheet v-if="s.publishOpen" />
       <DesignResultSheet v-if="s.designResultOpen" />
-      <AiTryOnSheet v-if="s.aiTryOnOpen" :design="s.aiTryOnLook" />
+      <AiTryOnSheet v-if="s.aiTryOnOpen" :design="s.aiTryOnLook" :initial-job-id="s.aiTryOnJobId" />
       <MessagesView v-if="s.messagesOpen" />
       <AuthorView v-if="s.authorProfile || s.authorLoading" />
       <ChatView v-if="s.chatOpen" />

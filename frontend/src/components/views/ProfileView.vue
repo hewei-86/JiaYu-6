@@ -126,6 +126,28 @@
         </view>
       </view>
 
+      <view v-else-if="section === 'tryons'" class="section-block">
+        <view class="section-head">
+          <text class="section-title">最近试戴</text>
+          <button class="sync-action" :disabled="tryonHistoryState === 'loading'" @tap="loadTryonHistory">
+            {{ tryonHistoryState === 'loading' ? '加载中…' : '刷新' }}
+          </button>
+        </view>
+        <text v-if="tryonHistoryState === 'error'" class="works-hint">试戴记录暂时无法加载，可以刷新重试。</text>
+        <text v-else-if="tryonHistoryState === 'ready' && !tryonJobs.length" class="works-hint">还没有试戴记录。</text>
+        <view class="tryon-history">
+          <button v-for="job in tryonJobs" :key="job.id" class="tryon-history-item" @tap="app.resumeAiTryOn(job.id)">
+            <image v-if="job.result_url" class="tryon-history-cover" :src="job.result_url" mode="aspectFill" lazy-load />
+            <view v-else class="tryon-history-cover tryon-history-placeholder" aria-hidden="true">✦</view>
+            <view class="tryon-history-copy">
+              <text class="tryon-history-name">{{ job.title || 'AI 试戴' }}</text>
+              <text class="tryon-history-meta">{{ formatTryonDate(job.created_at) }} · {{ tryonJobLabel(job) }}</text>
+            </view>
+            <text class="shortcut-arrow" aria-hidden="true">›</text>
+          </button>
+        </view>
+      </view>
+
       <view v-else-if="section === 'drafts'" class="section-block">
         <view class="section-head">
           <view class="section-heading-copy">
@@ -229,12 +251,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, toRef, watch } from 'vue'
 import LookArtwork from '../LookArtwork.vue'
 import ProfileSettingsSheet from './ProfileSettingsSheet.vue'
 import { lookStatus, useAppStore } from '../../composables/useAppStore'
 import { SHAPE_META } from '../../data/catalog'
-import { getMembership, type MembershipSummary } from '../../services/api'
+import { fetchAiTryonJobs, getMembership, type AiTryonJob, type MembershipSummary } from '../../services/api'
 import type { Look, PublishDraft } from '../../types'
 
 const app = useAppStore()
@@ -292,12 +314,46 @@ const favoritePosts = computed(() =>
     .filter((post): post is NonNullable<typeof post> => Boolean(post)),
 )
 const settings = ref<'menu' | 'edit' | null>(null)
-const section = ref<'works' | 'drafts' | 'favorites'>('works')
+const section = toRef(s, 'profileSection')
 const sections = [
   { id: 'works', label: '我的作品' },
+  { id: 'tryons', label: '试戴记录' },
   { id: 'drafts', label: '发布草稿' },
   { id: 'favorites', label: '收藏' },
 ] as const
+const tryonJobs = ref<AiTryonJob[]>([])
+const tryonHistoryState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
+let tryonHistoryRequest = 0
+
+async function loadTryonHistory() {
+  const request = ++tryonHistoryRequest
+  tryonHistoryState.value = 'loading'
+  try {
+    const jobs = await fetchAiTryonJobs()
+    if (request !== tryonHistoryRequest) return
+    tryonJobs.value = jobs
+    tryonHistoryState.value = 'ready'
+  } catch {
+    if (request === tryonHistoryRequest) tryonHistoryState.value = 'error'
+  }
+}
+
+function formatTryonDate(value: string) {
+  const date = new Date(value)
+  const minutes = String(date.getMinutes()).padStart(2, '0')
+  return `${date.getMonth() + 1}月${date.getDate()}日 ${date.getHours()}:${minutes}`
+}
+
+function tryonJobLabel(job: AiTryonJob) {
+  if (job.status === 'succeeded') return job.saved_look_id ? '已保存到作品' : '已生成'
+  if (job.status === 'failed') return '生成失败'
+  return job.status === 'processing' ? '生成中' : '等待生成'
+}
+
+watch([section, () => s.aiTryOnOpen], ([current, tryonOpen]) => {
+  if (current === 'tryons' && !tryonOpen) void loadTryonHistory()
+}, { immediate: true })
+
 const filter = ref<'all' | 'draft' | 'published'>('all')
 const filters = [
   { id: 'all', label: '全部' },
@@ -399,6 +455,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   membershipRequest++
+  tryonHistoryRequest++
   clearTimeout(membershipExpiryTimer)
 })
 
@@ -740,6 +797,27 @@ function viewPublished(look: Look) {
 }
 
 .section-block { margin-top: 13px; }
+
+.tryon-history { display: grid; gap: 8px; margin-top: 10px; }
+.tryon-history-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  padding: 8px 12px 8px 8px;
+  border: 1px solid var(--profile-border);
+  border-radius: 12px;
+  background: var(--profile-card);
+  color: var(--profile-ink);
+  text-align: left;
+  line-height: 1.35;
+}
+.tryon-history-item::after { border: 0; }
+.tryon-history-cover { width: 48px; height: 48px; flex: none; border-radius: 8px; }
+.tryon-history-placeholder { display: grid; place-items: center; background: #f1e3d7; color: #8b5647; }
+.tryon-history-copy { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
+.tryon-history-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
+.tryon-history-meta { color: var(--profile-muted); font-size: 11px; }
 
 .section-head {
   display: flex;

@@ -5,10 +5,12 @@ import mimetypes
 import uuid
 from datetime import datetime
 from typing import Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -22,8 +24,8 @@ from ..community_index import sync_posts
 from ..config import settings
 from ..db import get_db
 from ..deps import get_current_user
-from ..membership_service import charge_tryon_quota, remaining_tryons
-from ..models import Look, Post, PostDraft, TryonFeedback, TryonJob, User
+from ..membership_service import charge_tryon_quota, lock_account, remaining_tryons
+from ..models import Look, Post, PostDraft, TryonFeedback, TryonJob, TryonRequestKey, User
 from ..schemas import AiTryonCreateRequest, AiTryonPublishRequest, TryonDraftRequest
 from ..serializers import iso, look_public, post_public
 from ..tryon_design import render_design_reference
@@ -33,10 +35,12 @@ router = APIRouter(prefix="/api/v1/ai-tryon", tags=["ai-tryon"])
 
 
 def _job_view(job: TryonJob) -> dict:
+    title = (job.look_snapshot or {}).get("name")
     return {
         "id": job.id,
         "status": job.status,
         "provider": job.provider,
+        "title": title[:80] if isinstance(title, str) and title.strip() else "AI 试戴",
         "error_message": job.error_message,
         "result_url": public_media_url(job.result_asset_url),
         "created_at": iso(job.created_at),
@@ -49,6 +53,52 @@ def _owned_job(db: Session, user: User, job_id: int) -> TryonJob:
     if not job or job.user_id != user.id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="生成任务不存在")
     return job
+
+
+def _submitted_job(db: Session, user_id: int, key: str, *, locked: bool = False) -> TryonJob | None:
+    query = select(TryonJob).join(TryonRequestKey, TryonRequestKey.job_id == TryonJob.id).where(
+        TryonRequestKey.user_id == user_id, TryonRequestKey.request_key == key,
+    )
+    return db.scalar(query.with_for_update() if locked else query)
+
+
+def _submit_job(
+    db: Session, current: User, job: TryonJob, tasks: BackgroundTasks, key: str | None,
+) -> dict:
+    if key:
+        lock_account(db, current.id)
+        existing = _submitted_job(db, current.id, key, locked=True)
+        if existing:
+            db.refresh(current, with_for_update=True)
+            response = {**_job_view(existing), "remaining_quota": remaining_tryons(db, current)}
+            db.commit()
+            return response
+    balance = charge_tryon_quota(db, current, job)
+    if key:
+        db.add(TryonRequestKey(user_id=current.id, request_key=key, job_id=job.id))
+    db.commit()
+    db.refresh(job)
+    tasks.add_task(run_ai_tryon_job, job.id)
+    return {
+        **_job_view(job),
+        "remaining_quota": balance,
+        "note": "已提交即梦 Seedream 4.0（Ark），生成通常需要 20–60 秒。",
+    }
+
+
+def _saved_looks(db: Session, user_id: int, jobs: list[TryonJob]) -> dict[str, int]:
+    paths = {urlsplit(job.result_asset_url).path for job in jobs if job.result_asset_url}
+    if not paths:
+        return {}
+    rows = db.query(Look.cover_url, func.max(Look.id)).filter(
+        Look.user_id == user_id, Look.source == "ai-tryon", Look.status != "deleted",
+        or_(*(Look.cover_url.endswith(path, autoescape=True) for path in sorted(paths))),
+    ).group_by(Look.cover_url).all()
+    saved = {}
+    for cover, look_id in rows:
+        path = urlsplit(cover).path
+        saved[path] = max(look_id, saved.get(path, 0))
+    return saved
 
 
 class FeedbackInput(BaseModel):
@@ -84,9 +134,12 @@ def create_ai_tryon_job(
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    key = f"upload:{payload.request_key}" if payload.request_key else None
+    if key and (existing := _submitted_job(db, current.id, key)):
+        return {**_job_view(existing), "remaining_quota": remaining_tryons(db, current)}
     if not settings.jimeng_api_key:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="服务端未配置 JIMENG_API_KEY")
-    if remaining_tryons(db, current) <= 0:
+    if not key and remaining_tryons(db, current) <= 0:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="AI 试戴次数已用完，可前往会员中心")
 
     token = uuid.uuid4().hex
@@ -119,20 +172,40 @@ def create_ai_tryon_job(
         provider="jimeng",
     )
     try:
-        balance = charge_tryon_quota(db, current, job)
+        response = _submit_job(db, current, job, background_tasks, key)
     except HTTPException:
         db.rollback()
         _local_path(hand_url).unlink(missing_ok=True)
         _local_path(reference_url).unlink(missing_ok=True)
         raise
-    db.commit()
-    db.refresh(job)
-    background_tasks.add_task(run_ai_tryon_job, job.id)
-    return {
-        **_job_view(job),
-        "remaining_quota": balance,
-        "note": "已提交即梦 Seedream 4.0（Ark），生成通常需要 20–60 秒。",
-    }
+    if job.id is None:
+        _local_path(hand_url).unlink(missing_ok=True)
+        _local_path(reference_url).unlink(missing_ok=True)
+    return response
+
+
+@router.post("/jobs/{job_id}/retry", status_code=status.HTTP_201_CREATED)
+def retry_ai_tryon_job(
+    job_id: int, background_tasks: BackgroundTasks,
+    current: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    previous = _owned_job(db, current, job_id)
+    if previous.provider != "jimeng" or previous.status != "failed":
+        raise HTTPException(409, "只有失败的试戴任务可以重试")
+    key = f"retry:{previous.id}"
+    if existing := _submitted_job(db, current.id, key):
+        return {**_job_view(existing), "remaining_quota": remaining_tryons(db, current)}
+    if not settings.jimeng_api_key:
+        raise HTTPException(503, "试戴服务暂不可用，请稍后重试")
+    inputs = (previous.hand_asset_url, previous.reference_asset_url)
+    if not all(url and _local_path(url).is_file() for url in inputs):
+        raise HTTPException(409, "原照片已不可用，请重新上传")
+    job = TryonJob(
+        user_id=current.id, hand_asset_url=previous.hand_asset_url, reference_asset_url=previous.reference_asset_url,
+        look_snapshot=previous.look_snapshot, fidelity_settings=previous.fidelity_settings,
+        status="submitted", provider=previous.provider,
+    )
+    return _submit_job(db, current, job, background_tasks, key)
 
 
 @router.get("/jobs/{job_id}")
@@ -144,19 +217,24 @@ def get_ai_tryon_job(
     job = _owned_job(db, current, job_id)
     feedback = db.get(TryonFeedback, job.id)
     return {**_job_view(job), "remaining_quota": remaining_tryons(db, current),
-            "feedback_reason": feedback.reason if feedback else None}
+            "feedback_reason": feedback.reason if feedback else None,
+            "saved_look_id": _saved_looks(db, current.id, [job]).get(urlsplit(job.result_asset_url or "").path)}
 
 
 @router.get("/jobs")
 def list_ai_tryon_jobs(current: User = Depends(get_current_user), db: Session = Depends(get_db)):
     jobs = (
         db.query(TryonJob)
-        .filter(TryonJob.user_id == current.id)
-        .order_by(TryonJob.created_at.desc())
+        .filter(TryonJob.user_id == current.id, TryonJob.provider == "jimeng")
+        .order_by(TryonJob.created_at.desc(), TryonJob.id.desc())
         .limit(20)
         .all()
     )
-    return {"jobs": [_job_view(job) for job in jobs], "remaining_quota": remaining_tryons(db, current)}
+    saved = _saved_looks(db, current.id, jobs)
+    return {"jobs": [
+        {**_job_view(job), "saved_look_id": saved.get(urlsplit(job.result_asset_url or "").path)}
+        for job in jobs
+    ], "remaining_quota": remaining_tryons(db, current)}
 
 
 def _create_look(db: Session, user: User, job: TryonJob, title: str) -> Look:
@@ -185,8 +263,14 @@ def save_ai_tryon_result(
     job = _owned_job(db, current, job_id)
     if job.status != "succeeded" or not job.result_asset_url:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="结果尚未生成完成")
-    title = f"AI 上手图 · {datetime.now().strftime('%m月%d日')}"
-    look = _create_look(db, current, job, title)
+    lock_account(db, current.id)
+    look = db.scalar(select(Look).where(
+        Look.user_id == current.id, Look.source == "ai-tryon", Look.status != "deleted",
+        Look.cover_url.endswith(urlsplit(job.result_asset_url).path, autoescape=True),
+    ).order_by(Look.id.desc()).limit(1).with_for_update())
+    if look is None:
+        title = f"AI 上手图 · {datetime.now().strftime('%m月%d日')}"
+        look = _create_look(db, current, job, title)
     db.commit()
     db.refresh(look)
     return {"ok": True, "look": look_public(look), "look_id": look.id, "cover_url": look.cover_url}

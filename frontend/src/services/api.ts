@@ -572,6 +572,8 @@ export interface AiTryonJob {
   id: number
   status: 'submitted' | 'processing' | 'succeeded' | 'failed'
   provider: string
+  title?: string
+  saved_look_id?: number | null
   error_message?: string | null
   result_url?: string | null
   created_at: string
@@ -581,6 +583,7 @@ export interface AiTryonJob {
 }
 
 export function createAiTryonJob(payload: {
+  request_key?: string
   hand_image: string
   prompt?: string
   look_snapshot?: Record<string, unknown>
@@ -591,6 +594,10 @@ export function createAiTryonJob(payload: {
 
 export function getAiTryonJob(jobId: number): Promise<AiTryonJob> {
   return apiRequest<AiTryonJob>(`/ai-tryon/jobs/${jobId}`)
+}
+
+export function retryAiTryonJob(jobId: number): Promise<AiTryonJob> {
+  return apiRequest<AiTryonJob>(`/ai-tryon/jobs/${jobId}/retry`, { method: 'POST' })
 }
 
 export function submitAiTryonFeedback(jobId: number, reason: AiTryonFeedbackReason) {

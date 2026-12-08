@@ -120,6 +120,7 @@ class ColorUpdateRequest(BaseModel):
 
 
 class AiTryonCreateRequest(BaseModel):
+    request_key: str | None = Field(default=None, pattern=r"^[a-z0-9-]{16,64}$")
     hand_image: str = Field(min_length=100)
     reference_image: str | None = Field(default=None, min_length=100)
     design_hand: Literal["left", "right"] | None = None

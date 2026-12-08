@@ -135,8 +135,10 @@ interface AppState {
   publishDraftsLoaded: boolean
   designResultOpen: boolean
   aiTryOnOpen: boolean
+  aiTryOnJobId: number | null
+  profileSection: 'works' | 'tryons' | 'drafts' | 'favorites'
   aiTryOnLook: Look | null
-  aiTryOnPost: { look: Look; photo: string } | null
+  aiTryOnPost: { look: Look; photo: string; title: string } | null
   messagesOpen: boolean
   membershipOpen: boolean
   authorProfile: AuthorProfile | null
@@ -197,6 +199,8 @@ function initialState(): AppState {
     publishDraftsLoaded: false,
     designResultOpen: false,
     aiTryOnOpen: false,
+    aiTryOnJobId: null,
+    profileSection: 'works',
     aiTryOnLook: null,
     aiTryOnPost: null,
     messagesOpen: false,
@@ -407,13 +411,14 @@ export function useAppStore() {
     state.editingDraftId = null
     state.designResultOpen = false
     state.workbenchOpen = false
-    state.aiTryOnOpen = false
-    state.aiTryOnLook = null
-    state.aiTryOnPost = null
+    closeAiTryOn()
     state.messagesOpen = false
     state.membershipOpen = false
     state.authorProfile = null
-    if (tab === 'profile') void loadConversations()
+    if (tab === 'profile') {
+      state.profileSection = 'works'
+      void loadConversations()
+    }
   }
 
   function openMessages() {
@@ -939,6 +944,7 @@ export function useAppStore() {
   }
 
   function openAiTryOn() {
+    state.aiTryOnJobId = null
     state.aiTryOnLook = null
     state.aiTryOnPost = null
     state.aiTryOnOpen = true
@@ -946,6 +952,11 @@ export function useAppStore() {
     state.publishOpen = false
     state.designResultOpen = false
     state.workbenchOpen = false
+  }
+
+  function resumeAiTryOn(jobId: number) {
+    openAiTryOn()
+    state.aiTryOnJobId = jobId
   }
 
   function openSavedDesignTryOn(id: string) {
@@ -957,14 +968,17 @@ export function useAppStore() {
 
   function closeAiTryOn() {
     state.aiTryOnOpen = false
+    state.aiTryOnJobId = null
     state.aiTryOnLook = null
     state.aiTryOnPost = null
   }
 
   function openPostTryOn(post: CommunityPost, imageIndex = 0) {
     const photo = post.images?.[imageIndex] || post.coverUrl
+    const returnToPost = state.postDetailId === post.id
     openAiTryOn()
-    if (photo) state.aiTryOnPost = { look: cloneLook(post.look), photo }
+    if (returnToPost) state.postDetailId = post.id
+    if (photo) state.aiTryOnPost = { look: cloneLook(post.look), photo, title: post.title }
     else state.aiTryOnLook = cloneLook(post.look)
   }
 
@@ -1709,6 +1723,7 @@ export function useAppStore() {
     openDesignResult,
     closeDesignResult,
     openAiTryOn,
+    resumeAiTryOn,
     openSavedDesignTryOn,
     openPostTryOn,
     closeAiTryOn,

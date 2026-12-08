@@ -269,6 +269,14 @@ class TryonJob(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class TryonRequestKey(Base):
+    __tablename__ = "tryon_request_keys"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    request_key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("tryon_jobs.id"), unique=True)
+
+
 class TryonDiagnostics(Base):
     __tablename__ = "tryon_diagnostics"
 
