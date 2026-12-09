@@ -90,10 +90,28 @@
               </view>
               <view class="salon-actions">
                 <view v-if="merchantByPoi[salon.id]" class="action ghost" @tap.stop="consultAt(merchantByPoi[salon.id])">咨询</view>
-                <view v-if="salon.tel" class="action ghost" @tap.stop="callSalon(salon)">电话</view>
+                <!-- #ifdef H5 -->
+                <button
+                  v-if="getSalonDialNumber(salon.tel)"
+                  type="button"
+                  class="action ghost phone-button"
+                  :aria-expanded="contactSalonId === salon.id"
+                  @click.stop="toggleSalonContact(salon.id)"
+                >电话</button>
+                <!-- #endif -->
+                <!-- #ifndef H5 -->
+                <view v-if="getSalonDialNumber(salon.tel)" class="action ghost" @tap.stop="callSalon(salon)">电话</view>
+                <!-- #endif -->
                 <view class="action solid" @tap.stop="navigateTo(salon)">导航 ↗</view>
               </view>
             </view>
+            <!-- #ifdef H5 -->
+            <view v-if="contactSalonId === salon.id && getSalonDialNumber(salon.tel)" class="salon-contact" @click.stop>
+              <text class="salon-phone-number">{{ salon.tel }}</text>
+              <button type="button" class="action ghost phone-button" @click="copySalonPhone(salon)">复制号码</button>
+              <a class="action solid phone-link" :href="`tel:${getSalonDialNumber(salon.tel)}`">拨打</a>
+            </view>
+            <!-- #endif -->
           </view>
         </view>
       </view>
@@ -123,7 +141,7 @@ import { useAppStore } from '../../composables/useAppStore'
 import { useNearbySearch } from '../../composables/useNearbySearch'
 import type { DevicePoint, NearbySalon } from '../../services/nearby'
 import { salonApi } from '../../services/salonBusiness'
-import { distanceMeters, type GeoPoint } from '../../utils/nearbyLocation'
+import { distanceMeters, getSalonDialNumber, type GeoPoint } from '../../utils/nearbyLocation'
 // #ifdef H5
 import { convertBrowserPoint, loadAmapSdk } from '../../services/amap'
 // #endif
@@ -156,6 +174,7 @@ watch(() => props.pageVisible, visible => { if (visible) void refreshConsultable
 // #ifdef H5
 const mapMessage = ref('地图加载中…')
 const mapFailed = ref(false)
+const contactSalonId = ref('')
 let AMap: any
 let map: any
 let deviceMarker: any
@@ -174,6 +193,7 @@ function resetMapSelection() {
   devicePoint.value = null
   selectedId.value = ''
   // #ifdef H5
+  contactSalonId.value = ''
   deviceVersion++
   lastConversion = null
   destroyMap()
@@ -231,6 +251,9 @@ watch(result, (reply) => {
 watch(denied, (isDenied) => { if (isDenied && mode.value === 'device') resetMapSelection() })
 
 function selectSalon(salon: NearbySalon) {
+  // #ifdef H5
+  if (contactSalonId.value !== salon.id) contactSalonId.value = ''
+  // #endif
   selectedId.value = salon.id
   mapCenter.value = { lng: salon.lng, lat: salon.lat }
 }
@@ -240,11 +263,29 @@ function formatDistance(meters: number): string {
   return `${(meters / 1000).toFixed(1)} 公里`
 }
 
+// #ifdef H5
+function toggleSalonContact(id: string) {
+  contactSalonId.value = contactSalonId.value === id ? '' : id
+}
+
+function copySalonPhone(salon: NearbySalon) {
+  const phoneNumber = getSalonDialNumber(salon.tel)
+  if (!phoneNumber) return
+  uni.setClipboardData({
+    data: phoneNumber,
+    success: () => app.showToast('已复制门店电话'),
+    fail: () => app.showToast('自动复制失败，可手动选中号码复制'),
+  })
+}
+// #endif
+
+// #ifndef H5
 function callSalon(salon: NearbySalon) {
-  const phoneNumber = salon.tel?.replace(/[^\d+-]/g, '')
+  const phoneNumber = getSalonDialNumber(salon.tel)
   if (!phoneNumber) return
   uni.makePhoneCall({ phoneNumber, fail: () => app.showToast('拨号未完成') })
 }
+// #endif
 
 function navigateTo(salon: NearbySalon) {
   // #ifdef H5
@@ -621,6 +662,37 @@ onBeforeUnmount(() => {
 }
 
 /* #ifdef H5 */
+.salon-contact {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #e8d9ca;
+}
+
+.salon-phone-number {
+  flex: 1 0 auto;
+  font-size: 14px;
+  font-weight: 650;
+  user-select: text;
+}
+
+.phone-button {
+  margin: 0;
+  font-family: inherit;
+  line-height: normal;
+}
+
+.phone-button::after {
+  border: 0;
+}
+
+.phone-link {
+  text-decoration: none;
+}
+
 @media (min-width: 900px) {
   .nearby-page {
     padding-top: 30px;

@@ -15,3 +15,8 @@ export function distanceMeters(a: GeoPoint, b: GeoPoint): number {
 export function shouldRefreshNearby(last: (GeoPoint & { requestedAt: number }) | null, point: GeoPoint, now: number): boolean {
   return !last || (now - last.requestedAt >= 30_000 && distanceMeters(last, point) >= 300)
 }
+
+export function getSalonDialNumber(tel: string | null): string | null {
+  const number = tel?.replace(/[\s().-]/g, '') ?? ''
+  return /^\+?\d{5,20}$/.test(number) ? number : null
+}
