@@ -83,7 +83,7 @@
           <text class="source-action">复制原帖链接 ↗</text>
         </view>
 
-        <view class="recipe-card">
+        <view v-if="hasRecipe" class="recipe-card">
           <view class="recipe-head">
             <view class="recipe-title-wrap">
               <text class="recipe-kicker">THE RECIPE</text>
@@ -176,11 +176,12 @@
       <view class="action-icon-button" @tap="toggleFavorite">
         <text class="action-bookmark" :class="{ active: app.isFavorite(post.id) }">⌑</text>
       </view>
-      <view class="tryon-button" @tap="app.openPostTryOn(post, activeImage)">AI 试戴</view>
-      <view class="tryon-button" @tap="tryOnLook">
-        <text>创作同款</text>
-        <text class="tryon-arrow">↗</text>
-      </view>
+      <button class="tryon-button" hover-class="post-action-pressed" @tap="app.openPostTryOn(post, activeImage)">
+        <text>AI 试戴</text>
+      </button>
+      <button class="same-style-button" hover-class="post-action-pressed" @tap="tryOnLook">
+        <text>{{ hasRecipe ? '创作同款' : '用原图做参考' }}</text>
+      </button>
     </view>
   </view>
 </template>
@@ -196,6 +197,8 @@ const s = app.state
 const commentText = ref('')
 
 const post = computed(() => (s.postDetailId ? app.getPost(s.postDetailId) : undefined))
+const hasRecipe = computed(() => post.value && !post.value.referenceOnly && !post.value.external &&
+  post.value.look.source !== 'ai-tryon')
 const comments = computed(() => (post.value ? app.getComments(post.value.id) : []))
 const activeImage = ref(0)
 const gallery = computed(() => {
@@ -959,26 +962,29 @@ function copySource() {
   color: #a77749;
 }
 
-.tryon-button {
+.tryon-button,
+.same-style-button {
   flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 0 5px;
   height: 46px;
+  border: 1px solid transparent;
   border-radius: 23px;
-  background: #2b211b;
-  color: #f8eddf;
   display: flex;
-  flex-direction: row;
   align-items: center;
-  justify-content: space-between;
-  padding: 0 19px;
-  font-family: 'Noto Sans SC', 'PingFang SC', sans-serif;
-  font-size: 10px;
-  letter-spacing: 0.6px;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
 }
 
-.tryon-arrow {
-  font-family: Georgia, serif;
-  color: #d5b184;
-  font-size: 16px;
+.tryon-button { background: #2b211b; color: #f8eddf; }
+.same-style-button { background: #fff9f0; color: #5b4333; border-color: #deccb9; }
+.tryon-button::after, .same-style-button::after { border: 0; }
+.post-action-pressed, .tryon-button:active, .same-style-button:active {
+  opacity: .72;
+  transform: scale(.97);
 }
 
 .detail-topbar {

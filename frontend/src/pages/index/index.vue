@@ -11,7 +11,7 @@
         <ProfileView v-else />
       </view>
 
-      <PostDetailView v-if="s.postDetailId" />
+      <PostDetailView v-if="s.postDetailId" v-show="!s.aiTryOnOpen" />
       <PublishSheet v-if="s.publishOpen" />
       <DesignResultSheet v-if="s.designResultOpen" />
       <AiTryOnSheet v-if="s.aiTryOnOpen" :design="s.aiTryOnLook" :initial-job-id="s.aiTryOnJobId" />
