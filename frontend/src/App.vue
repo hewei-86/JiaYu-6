@@ -52,9 +52,11 @@ text {
   line-height: inherit;
 }
 
+/* #ifdef H5 */
 * {
   -webkit-tap-highlight-color: transparent;
 }
+/* #endif */
 
 input,
 textarea {

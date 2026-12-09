@@ -391,8 +391,8 @@ export function useAppStore() {
     if (!post.favorited) state.favoritePostIds = state.favoritePostIds.filter((id) => id !== post.id)
   }
 
-  async function hydrateRemotePost(postId: string) {
-    const apiId = remotePostNumber(postId)
+  async function hydrateRemotePost(postId: string, knownRecommendation = false) {
+    const apiId = knownRecommendation && /^[1-9]\d*$/.test(postId) ? Number(postId) : remotePostNumber(postId)
     if (!apiId || state.backendStatus !== 'online') return
     const epoch = sessionEpoch
     try {
@@ -400,6 +400,12 @@ export function useAppStore() {
       if (epoch === sessionEpoch) storePostDetails(mapRemotePost(raw))
     } catch (error) {
       console.warn('Unable to refresh remote post details.', error)
+    }
+  }
+
+  function loadAssistantCardPosts(postIds: string[]) {
+    for (const id of new Set(postIds)) {
+      if (!getPost(id)) void hydrateRemotePost(id, true)
     }
   }
 
@@ -1753,6 +1759,7 @@ export function useAppStore() {
     sendMessage,
     addWorkbenchHistory,
     openAssistantThread,
+    loadAssistantCardPosts,
     newAssistantThread,
     sendAssistantMessage,
   }

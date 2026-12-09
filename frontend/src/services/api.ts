@@ -20,6 +20,7 @@ import type {
 } from '../types'
 import { DEFAULT_LOOK } from '../data/looks'
 import { readStudioLayout } from '../utils/studioLayout'
+import { resolvePostMediaUrl } from '../utils/postMediaUrl'
 
 export const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) || 'http://127.0.0.1:8000/api/v1'
 const TOKEN_KEY = 'nailed-atelier:phone-session'
@@ -543,6 +544,8 @@ export function mapRemoteComment(comment: RemoteComment): PostComment {
 export function mapRemotePost(raw: RemotePost): CommunityPost & { liked: boolean; favorited: boolean } {
   const look = mapRemoteLook(raw.look, pickTheme(raw))
   const comments = (raw.comments || []).map(mapRemoteComment)
+  const coverUrl = resolvePostMediaUrl(raw.cover_url, API_BASE)
+  const images = (raw.images || []).map((image) => resolvePostMediaUrl(image, API_BASE) || '').filter(Boolean)
   return {
     id: String(raw.id),
     look,
@@ -556,8 +559,8 @@ export function mapRemotePost(raw: RemotePost): CommunityPost & { liked: boolean
     featured: raw.featured,
     liked: raw.liked,
     favorited: raw.favorited,
-    coverUrl: raw.cover_url || undefined,
-    images: raw.images?.length ? raw.images : raw.cover_url ? [raw.cover_url] : [],
+    coverUrl,
+    images: images.length ? images : coverUrl ? [coverUrl] : [],
     referenceOnly: !raw.look.nails?.left?.length && !raw.look.nails?.right?.length,
   }
 }

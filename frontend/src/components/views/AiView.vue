@@ -268,6 +268,14 @@ watch(
   () => scrollToBottom(),
 )
 
+watch(
+  () => s.backendStatus === 'online'
+    ? activeThread.value?.messages.flatMap((message) => message.cards?.map((card) => card.postId) ?? [])
+    : undefined,
+  (postIds) => { if (postIds?.length) app.loadAssistantCardPosts(postIds) },
+  { immediate: true },
+)
+
 async function openCardPost(postId: string) {
   if (openingPostId.value) return
   historyOpen.value = false
