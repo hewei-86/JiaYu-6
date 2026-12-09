@@ -1,7 +1,7 @@
 <template>
   <view class="bottom-nav" :class="{ covered }" role="navigation" aria-label="主导航">
     <view class="app-brand">
-      <text class="app-brand-name">甲</text>
+      <text class="app-brand-name">甲语</text>
       <text class="app-brand-label">NAILTALE</text>
     </view>
     <view class="nav-inner">
