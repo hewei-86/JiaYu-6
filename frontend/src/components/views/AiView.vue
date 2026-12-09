@@ -82,6 +82,12 @@
           <view class="chat-date-line"></view>
         </view>
 
+        <text v-if="s.assistantDetailStatus === 'loading'" class="history-status">正在加载对话…</text>
+        <view v-else-if="s.assistantDetailStatus === 'error'" class="history-status">
+          <text>对话同步失败</text>
+          <text class="history-retry" @tap="app.openAssistantThread(activeThread.id)">重试</text>
+        </view>
+
         <view v-for="message in activeThread.messages" :key="message.id" class="message-block">
           <view v-if="message.role === 'user'" class="user-message-row">
             <view class="user-bubble">
@@ -131,7 +137,7 @@
                 </scroll-view>
               </view>
 
-              <view v-if="message.followups?.length" class="followup-row">
+              <view v-if="message.id === latestAssistantMessageId && message.cards?.length && message.followups?.length" class="followup-row">
                 <view
                   v-for="followup in message.followups"
                   :key="followup"
@@ -144,13 +150,13 @@
 
               <view class="message-source">
                 <text class="source-star">✦</text>
-                <text>参考 {{ message.cards?.length || 0 }} 套公开社区作品 · AI 建议仅供参考</text>
+                <text>{{ message.cards?.length ? `参考 ${message.cards.length} 套公开社区作品 · ` : '' }}AI 建议仅供参考</text>
               </view>
             </view>
           </view>
         </view>
 
-        <view v-if="s.aiTyping" class="assistant-message-row typing-row">
+        <view v-if="s.assistantSendingThreadId === activeThread.id" class="assistant-message-row typing-row">
           <view class="chat-avatar ai-avatar typing-avatar">✦</view>
           <view class="typing-bubble">
             <view class="typing-dot"></view>
@@ -169,13 +175,13 @@
           v-model="draft"
           class="ai-input"
           type="text"
-          :disabled="s.aiTyping"
+          :disabled="sendingUnavailable"
           placeholder="问问 AI：黄皮适合什么秋冬色？"
           placeholder-class="ai-placeholder"
           confirm-type="send"
           @confirm="sendDraft"
         />
-        <view class="ai-send" :class="{ active: draft.trim() && !s.aiTyping }" @tap="sendDraft">
+        <view class="ai-send" :class="{ active: draft.trim() && !sendingUnavailable }" @tap="sendDraft">
           <text>↑</text>
         </view>
       </view>
@@ -189,6 +195,11 @@
           <text class="history-title">对话记录</text>
           <text class="history-close" @tap="historyOpen = false">×</text>
         </view>
+        <text v-if="s.assistantHistoryStatus === 'loading'" class="history-status">正在同步对话记录…</text>
+        <view v-else-if="s.assistantHistoryStatus === 'error'" class="history-status">
+          <text>历史同步失败</text>
+          <text class="history-retry" @tap="app.loadAssistantHistory()">重试</text>
+        </view>
         <view v-if="s.threads.length" class="history-list">
           <view
             v-for="thread in s.threads"
@@ -200,12 +211,18 @@
             <view class="history-item-icon">✦</view>
             <view class="history-item-copy">
               <text class="history-item-title">{{ thread.title }}</text>
-              <text class="history-item-meta">{{ thread.messages.length }} 条消息 · {{ formatDate(thread.createdAt) }}</text>
+              <text class="history-item-meta">{{ Math.max(thread.messageCount ?? 0, thread.messages.length) }} 条消息 · {{ formatDate(thread.updatedAt ?? thread.createdAt) }}</text>
             </view>
             <text class="history-item-arrow">›</text>
+            <button
+              class="history-delete"
+              :disabled="Boolean(s.deletingAssistantThreadId)"
+              :aria-label="`删除对话 ${thread.title}`"
+              @tap.stop="confirmDeleteThread(thread.id, thread.title)"
+            >{{ s.deletingAssistantThreadId === thread.id ? '删除中…' : '删除' }}</button>
           </view>
         </view>
-        <view v-else class="history-empty">
+        <view v-else-if="s.assistantHistoryStatus === 'ready'" class="history-empty">
           <text>还没有对话记录。</text>
           <text class="history-empty-sub">从一句“想做什么风格”开始吧。</text>
         </view>
@@ -229,6 +246,11 @@ const historyOpen = ref(false)
 const openingPostId = ref('')
 const scrollAnchor = ref('')
 const activeThread = computed(() => app.activeThread.value)
+const latestAssistantMessageId = computed(() => [...(activeThread.value?.messages ?? [])].reverse()
+  .find((message) => message.role === 'assistant')?.id)
+const sendingUnavailable = computed(() => s.aiTyping || s.assistantDetailStatus === 'loading'
+  || (s.deletingAssistantThreadId !== null && s.deletingAssistantThreadId === s.activeThreadId)
+  || (s.assistantDetailStatus === 'error' && !activeThread.value?.messages.length))
 const prompts = app.aiOpeners.slice(0, 4)
 const postCount = computed(() => app.allPosts.value.length)
 
@@ -241,14 +263,14 @@ const threadDate = computed(() => {
 
 function sendDraft() {
   const text = draft.value.trim()
-  if (!text || s.aiTyping) return
+  if (!text || sendingUnavailable.value) return
   app.sendAssistantMessage(text)
   draft.value = ''
   scrollToBottom()
 }
 
 function sendPrompt(prompt: string) {
-  if (s.aiTyping) return
+  if (sendingUnavailable.value) return
   app.sendAssistantMessage(prompt)
   historyOpen.value = false
   scrollToBottom()
@@ -308,12 +330,32 @@ function createFromCard(postId: string) {
 
 function toggleHistory() {
   historyOpen.value = !historyOpen.value
+  if (historyOpen.value && s.assistantHistoryStatus !== 'error') void app.loadAssistantHistory()
 }
 
 function openThread(threadId: string) {
+  if (s.deletingAssistantThreadId === threadId) return
   app.openAssistantThread(threadId)
   historyOpen.value = false
   scrollToBottom()
+}
+
+async function confirmDeleteThread(threadId: string, title: string) {
+  if (s.deletingAssistantThreadId) return
+  if (s.assistantSendingThreadId === threadId) {
+    app.showToast('请等这一轮回复结束再删除')
+    return
+  }
+  const { confirm } = await uni.showModal({
+    title: '删除对话',
+    content: `删除「${title}」及其中的历史消息？`,
+    confirmText: '删除',
+    confirmColor: '#9b3d34',
+  })
+  if (!confirm) return
+  const wasActive = s.activeThreadId === threadId
+  await app.deleteAssistantThread(threadId)
+  if (wasActive && !s.activeThreadId && !s.threads.some((thread) => thread.id === threadId)) draft.value = ''
 }
 
 function startNewChat() {
@@ -1152,6 +1194,27 @@ function formatDate(timestamp: number) {
   color: #af957d;
 }
 
+.history-delete {
+  flex-shrink: 0;
+  min-height: 34px;
+  margin: 0;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 10px;
+  background: #f8e9e2;
+  color: #8d3b32;
+  font-size: 12px;
+  line-height: 34px;
+}
+
+.history-delete::after {
+  border: 0;
+}
+
+.history-delete[disabled] {
+  opacity: 0.65;
+}
+
 .history-empty {
   padding: 26px 6px;
   display: flex;
@@ -1166,6 +1229,22 @@ function formatDate(timestamp: number) {
 .history-empty-sub {
   font-size: 7.5px;
   color: #b09882;
+}
+
+.history-status {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0;
+  font-size: 12px;
+  color: #745644;
+}
+
+.history-retry {
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
 }
 
 .history-footer {

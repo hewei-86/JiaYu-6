@@ -270,6 +270,21 @@ export interface RemoteAssistantReply {
   assistant_message: RemoteAssistantMessage
 }
 
+export interface RemoteAssistantThreadSummary {
+  id: number
+  title: string
+  message_count: number
+  created_at: string
+  updated_at: string
+}
+
+export interface RemoteAssistantThread {
+  id: number
+  title: string
+  created_at: string
+  messages: RemoteAssistantMessage[]
+}
+
 export interface RemoteLookResponse {
   id: number
   name: string
@@ -409,6 +424,18 @@ export async function updateRemoteLook(
 
 export async function deleteRemoteLook(lookId: number): Promise<{ ok: boolean }> {
   return apiRequest<{ ok: boolean }>(`/looks/${lookId}`, { method: 'DELETE' })
+}
+
+export function fetchRemoteAssistantThreads() {
+  return apiRequest<{ threads: RemoteAssistantThreadSummary[]; deleted_thread_ids?: number[] }>('/assistant/threads')
+}
+
+export function fetchRemoteAssistantThread(threadId: number) {
+  return apiRequest<RemoteAssistantThread>(`/assistant/threads/${threadId}`)
+}
+
+export function deleteRemoteAssistantThread(threadId: number) {
+  return apiRequest<void>(`/assistant/threads/${threadId}`, { method: 'DELETE' })
 }
 
 export async function createRemoteThread(): Promise<{ id: number; title: string }> {

@@ -47,7 +47,10 @@ def list_threads(current: User = Depends(get_current_user), db: Session = Depend
                 "updated_at": iso(thread.updated_at),
             }
         )
-    return {"threads": payload}
+    deleted = db.query(AssistantThread.id).filter(
+        AssistantThread.user_id == current.id, AssistantThread.status == "deleted",
+    ).all()
+    return {"threads": payload, "deleted_thread_ids": [thread_id for (thread_id,) in deleted]}
 
 
 @router.post("/assistant/threads", status_code=status.HTTP_201_CREATED)
@@ -67,7 +70,7 @@ def create_thread(current: User = Depends(get_current_user), db: Session = Depen
 @router.get("/assistant/threads/{thread_id}")
 def get_thread(thread_id: int, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
     thread = db.get(AssistantThread, thread_id)
-    if not thread or thread.user_id != current.id:
+    if not thread or thread.user_id != current.id or thread.status != "active":
         raise HTTPException(status_code=404, detail="对话不存在")
     messages = (
         db.query(AssistantMessage)
@@ -91,7 +94,7 @@ def send_message(
     db: Session = Depends(get_db),
 ):
     thread = db.get(AssistantThread, thread_id)
-    if not thread or thread.user_id != current.id:
+    if not thread or thread.user_id != current.id or thread.status != "active":
         raise HTTPException(status_code=404, detail="对话不存在")
     result = create_reply(db, thread, payload)
     return {

@@ -174,6 +174,8 @@ export interface AssistantThread {
   title: string
   messages: AssistantMessage[]
   createdAt: number
+  updatedAt?: number
+  messageCount?: number
 }
 
 export interface TryOnHistoryItem {

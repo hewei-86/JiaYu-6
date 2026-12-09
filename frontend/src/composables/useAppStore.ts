@@ -28,7 +28,8 @@ import { AI_OPENERS, COMMUNITY_POSTS, DEFAULT_LOOK, XHS_POSTS, cloneLook } from 
 import { COLORS } from '../data/catalog'
 import type { FixedNailStyleId } from '../data/fixedNailStyles'
 import { applyNailMaterial } from '../data/nailMaterials'
-import { buildLocalAssistantReply } from '../utils/assistant'
+import { buildLocalAssistantReply, recentRecommendationPreferences } from '../utils/assistant'
+import { mapAssistantMessage, mergeAssistantMessages, mergeAssistantThreads } from '../utils/assistantHistory'
 import { readStudioHandScale } from '../utils/studioLayout'
 import {
   changeMyPassword,
@@ -39,6 +40,7 @@ import {
   createRemoteThread,
   createRemoteTryonJob,
   createRemoteDraft,
+  deleteRemoteAssistantThread,
   deleteRemoteDraft,
   deleteRemoteLook,
   fetchPostDrafts,
@@ -57,6 +59,8 @@ import {
   fetchConversationMessages,
   fetchConversations,
   fetchMe,
+  fetchRemoteAssistantThread,
+  fetchRemoteAssistantThreads,
   fetchRemoteColors,
   fetchRemotePost,
   fetchRemotePosts,
@@ -80,12 +84,15 @@ import { ApiError } from '../services/api'
 import type { RemotePost } from '../services/api'
 
 type BackendStatus = 'idle' | 'connecting' | 'online' | 'offline'
+type AssistantLoadStatus = 'idle' | 'loading' | 'ready' | 'error'
 
 const STORAGE_KEY = 'nailed-atelier:state:v1'
 const CURRENT_USER = reactive<Author>({ id: '', name: '', handle: '', initial: '', tone: '' })
 const session = reactive<{ status: 'checking' | 'guest' | 'ready' | 'unavailable' }>({ status: 'checking' })
 let accountStorageKey: string | null = null
 let sessionEpoch = 0
+let assistantDetailRequest = 0
+let assistantHistoryRequest = 0
 let looksRevision = 0
 const lookWrites = new Map<string, Promise<number | undefined>>()
 
@@ -101,6 +108,7 @@ interface PersistedState {
   skinTone?: SkinToneId
   studioHandScale?: Record<Hand, number>
   threads?: AssistantThread[]
+  activeThreadId?: string | null
   workbenchHistory?: TryOnHistoryItem[]
   remoteLookIds?: Record<string, number>
   pendingLookIds?: string[]
@@ -125,6 +133,10 @@ interface AppState {
   studioHandScale: Record<Hand, number>
   threads: AssistantThread[]
   activeThreadId: string | null
+  assistantHistoryStatus: AssistantLoadStatus
+  assistantDetailStatus: AssistantLoadStatus
+  assistantSendingThreadId: string | null
+  deletingAssistantThreadId: string | null
   aiTyping: boolean
   workbenchOpen: boolean
   postDetailId: string | null
@@ -189,6 +201,10 @@ function initialState(): AppState {
     studioHandScale: readStudioHandScale(null),
     threads: [],
     activeThreadId: null,
+    assistantHistoryStatus: 'idle',
+    assistantDetailStatus: 'idle',
+    assistantSendingThreadId: null,
+    deletingAssistantThreadId: null,
     aiTyping: false,
     workbenchOpen: false,
     postDetailId: null,
@@ -311,10 +327,14 @@ export function useAppStore() {
         if (token !== getAuthToken()) return
         if (!me.user.userId) throw new ApiError('无法读取账号信息')
         const key = `${STORAGE_KEY}:user:${me.user.userId}`
+        let restoreLatestAssistant = false
         if (key !== accountStorageKey) {
           sessionEpoch += 1
           accountStorageKey = key
-          Object.assign(state, initialState(), readPersisted(key))
+          const saved = readPersisted(key)
+          restoreLatestAssistant = saved.activeThreadId === undefined
+          Object.assign(state, initialState(), saved)
+          if (restoreLatestAssistant) state.activeThreadId = state.threads[0]?.id ?? null
         }
         Object.assign(CURRENT_USER, me.user)
         state.myUserId = me.user.userId
@@ -324,6 +344,8 @@ export function useAppStore() {
         state.hasPassword = me.hasPassword
         state.backendStatus = 'online'
         session.status = 'ready'
+        if (state.activeThreadId) void openAssistantThread(state.activeThreadId)
+        void loadAssistantHistory(restoreLatestAssistant)
 
         const [colors, posts] = await Promise.allSettled([fetchRemoteColors(), fetchRemotePosts()])
         if (token !== getAuthToken()) return
@@ -1567,9 +1589,63 @@ export function useAppStore() {
     }
   }
 
-  function openAssistantThread(threadId: string) {
+  async function loadAssistantHistory(restoreLatest = false) {
+    if (state.backendStatus !== 'online' || state.assistantHistoryStatus === 'loading') return
+    const epoch = sessionEpoch
+    const request = ++assistantHistoryRequest
+    const selection = assistantDetailRequest
+    state.assistantHistoryStatus = 'loading'
+    try {
+      const result = await fetchRemoteAssistantThreads()
+      if (epoch !== sessionEpoch || request !== assistantHistoryRequest) return
+      const { threads, remoteIds } = mergeAssistantThreads(
+        state.threads, state.remoteThreadIds, result.threads, result.deleted_thread_ids,
+      )
+      state.threads = threads
+      state.remoteThreadIds = remoteIds
+      state.assistantHistoryStatus = 'ready'
+      if (state.activeThreadId && !threads.some((thread) => thread.id === state.activeThreadId)) {
+        newAssistantThread()
+      }
+      persistState()
+      if (restoreLatest && selection === assistantDetailRequest && !state.activeThreadId && threads.length) {
+        void openAssistantThread(threads[0].id)
+      }
+    } catch {
+      if (epoch === sessionEpoch && request === assistantHistoryRequest) state.assistantHistoryStatus = 'error'
+    }
+  }
+
+  async function openAssistantThread(threadId: string) {
+    if (state.deletingAssistantThreadId === threadId) return
+    const request = ++assistantDetailRequest
+    const epoch = sessionEpoch
     state.activeThreadId = threadId
-    state.aiTyping = false
+    const remoteId = state.remoteThreadIds[threadId]
+    const shouldLoad = remoteId && state.backendStatus === 'online' && state.assistantSendingThreadId !== threadId
+    state.assistantDetailStatus = shouldLoad ? 'loading' : 'idle'
+    persistState()
+    if (!shouldLoad) return
+    try {
+      const detail = await fetchRemoteAssistantThread(remoteId)
+      if (epoch !== sessionEpoch || request !== assistantDetailRequest) return
+      const thread = state.threads.find((item) => item.id === threadId)
+      if (thread) {
+        thread.title = detail.title
+        thread.messages = mergeAssistantMessages(thread.messages, detail.messages.map(mapAssistantMessage))
+        thread.messageCount = thread.messages.length
+        persistState()
+      }
+      state.assistantDetailStatus = 'ready'
+    } catch (error) {
+      if (epoch !== sessionEpoch || request !== assistantDetailRequest) return
+      if (error instanceof ApiError && error.status === 404) {
+        removeAssistantThread(threadId)
+        showToast('这条对话已不存在')
+      } else {
+        state.assistantDetailStatus = 'error'
+      }
+    }
   }
 
   function createThread(title: string): AssistantThread {
@@ -1581,18 +1657,60 @@ export function useAppStore() {
     }
     state.threads = [thread, ...state.threads]
     state.activeThreadId = thread.id
-    return thread
+    return state.threads[0]
   }
 
   function newAssistantThread() {
+    assistantDetailRequest += 1
     state.activeThreadId = null
-    state.aiTyping = false
+    state.assistantDetailStatus = 'idle'
+    persistState()
+  }
+
+  function removeAssistantThread(threadId: string) {
+    state.threads = state.threads.filter((thread) => thread.id !== threadId)
+    delete state.remoteThreadIds[threadId]
+    // A list request started before deletion may still contain this conversation.
+    if (state.assistantHistoryStatus === 'loading') {
+      assistantHistoryRequest += 1
+      state.assistantHistoryStatus = 'idle'
+      void loadAssistantHistory()
+    }
+    if (state.activeThreadId === threadId) newAssistantThread()
+    else persistState()
+  }
+
+  async function deleteAssistantThread(threadId: string) {
+    if (state.deletingAssistantThreadId || !state.threads.some((thread) => thread.id === threadId)) return
+    if (state.assistantSendingThreadId === threadId) {
+      showToast('请等这一轮回复结束再删除')
+      return
+    }
+    const remoteId = state.remoteThreadIds[threadId]
+    if (remoteId && state.backendStatus !== 'online') {
+      showToast('联网后才能删除已同步的对话')
+      return
+    }
+    const epoch = sessionEpoch
+    state.deletingAssistantThreadId = threadId
+    try {
+      if (remoteId) await deleteRemoteAssistantThread(remoteId)
+      if (epoch !== sessionEpoch) return
+      removeAssistantThread(threadId)
+      showToast('对话已删除')
+    } catch {
+      if (epoch === sessionEpoch) showToast('删除失败，请重试')
+    } finally {
+      if (epoch === sessionEpoch) state.deletingAssistantThreadId = null
+    }
   }
 
   async function sendAssistantMessage(raw: string) {
     const epoch = sessionEpoch
     const text = raw.trim()
-    if (!text || state.aiTyping) return
+    if (!text || state.aiTyping || (state.activeThreadId && state.deletingAssistantThreadId === state.activeThreadId)
+      || state.assistantDetailStatus === 'loading'
+      || (state.assistantDetailStatus === 'error' && !activeThread.value?.messages.length)) return
     const thread = activeThread.value ?? createThread(text)
     const userMessage: AssistantMessage = {
       id: `msg-${Date.now()}`,
@@ -1602,13 +1720,17 @@ export function useAppStore() {
     }
     thread.messages.push(userMessage)
     state.aiTyping = true
+    state.assistantSendingThreadId = thread.id
+    persistState()
 
     const capturedThreadId = thread.id
-    const previousUserText = [...thread.messages]
-      .reverse()
-      .slice(1)
-      .find((message) => message.role === 'user')?.content
-    const previousIds = thread.messages.flatMap((message) => message.cards?.map((card) => card.postId) ?? [])
+    const previousMessages = thread.messages.slice(0, -1)
+    const recentAssistantReplies = previousMessages.filter((message) => message.role === 'assistant').reverse()
+    const lastCardIds = recentAssistantReplies.find((message) => message.cards?.length)?.cards?.map((card) => card.postId) ?? []
+    const previousIds = previousMessages.flatMap((message) => message.cards?.map((card) => card.postId) ?? [])
+    const previousPreferences = recentRecommendationPreferences(previousMessages.slice(-10)
+      .filter((message) => message.role === 'user')
+      .map((message) => message.content))
     const followups = text.includes('黄皮') || text.includes('显白')
       ? ['再深一点', '不要太红', '换一批']
       : text.includes('通勤')
@@ -1622,6 +1744,7 @@ export function useAppStore() {
         let remoteThreadId = state.remoteThreadIds[capturedThreadId]
         if (!remoteThreadId) {
           const remoteThread = await createRemoteThread()
+          if (epoch !== sessionEpoch) return
           remoteThreadId = remoteThread.id
           state.remoteThreadIds = {
             ...state.remoteThreadIds,
@@ -1629,23 +1752,20 @@ export function useAppStore() {
           }
         }
         const result = await sendRemoteAssistantMessage(remoteThreadId, text)
+        if (epoch !== sessionEpoch) return
         const target = state.threads.find((item) => item.id === capturedThreadId)
-        if (!target) {
-          state.aiTyping = false
-          return
+        if (target) {
+          const index = target.messages.findIndex((message) => message.id === userMessage.id)
+          if (index >= 0) target.messages.splice(index, 1, mapAssistantMessage(result.user_message))
+          const answer = mapAssistantMessage(result.assistant_message)
+          target.messages.push({ ...answer, followups: answer.cards?.length ? followups : undefined })
+          target.title = result.title
+          target.updatedAt = Date.now()
+          target.messageCount = target.messages.length
+          state.threads = [target, ...state.threads.filter((item) => item.id !== capturedThreadId)]
+          persistState()
         }
-        const remoteMessage = result.assistant_message
-        target.messages.push({
-          id: `msg-${Date.now()}-ai`,
-          role: 'assistant',
-          content: remoteMessage.content,
-          cards: (remoteMessage.cards || []).map((card) => ({
-            postId: String(card.post_id),
-            reason: card.reason,
-          })),
-          followups,
-          time: '刚刚',
-        })
+        state.assistantSendingThreadId = null
         state.aiTyping = false
         return
       } catch (error) {
@@ -1658,6 +1778,7 @@ export function useAppStore() {
       if (epoch !== sessionEpoch) return
       const target = state.threads.find((item) => item.id === capturedThreadId)
       if (!target) {
+        state.assistantSendingThreadId = null
         state.aiTyping = false
         return
       }
@@ -1665,7 +1786,9 @@ export function useAppStore() {
         text,
         allPosts.value,
         previousIds,
-        previousUserText ?? '',
+        previousPreferences,
+        lastCardIds,
+        Boolean(recentAssistantReplies[0]?.cards?.length),
       )
       const assistantMessage: AssistantMessage = {
         id: `msg-${Date.now()}-ai`,
@@ -1676,7 +1799,12 @@ export function useAppStore() {
         time: '刚刚',
       }
       target.messages.push(assistantMessage)
+      target.updatedAt = Date.now()
+      target.messageCount = target.messages.length
+      state.threads = [target, ...state.threads.filter((item) => item.id !== capturedThreadId)]
+      state.assistantSendingThreadId = null
       state.aiTyping = false
+      persistState()
     }, 900)
   }
 
@@ -1759,6 +1887,8 @@ export function useAppStore() {
     sendMessage,
     addWorkbenchHistory,
     openAssistantThread,
+    deleteAssistantThread,
+    loadAssistantHistory,
     loadAssistantCardPosts,
     newAssistantThread,
     sendAssistantMessage,
@@ -1793,6 +1923,7 @@ function persistState() {
       skinTone: state.skinTone,
       studioHandScale: state.studioHandScale,
       threads: state.threads,
+      activeThreadId: state.activeThreadId,
       workbenchHistory: state.workbenchHistory,
       remoteLookIds: state.remoteLookIds,
       pendingLookIds: state.pendingLookIds,
