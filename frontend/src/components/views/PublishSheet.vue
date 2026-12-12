@@ -61,6 +61,7 @@
               >
                 <view class="work-thumb">
                   <image v-if="item.coverUrl" class="work-thumb-image" :src="item.coverUrl" mode="aspectFill" />
+                  <text v-else-if="item.summaryOnly">{{ item.name }}</text>
                   <LookArtwork v-else :look="item" variant="card" />
                 </view>
                 <text class="work-name">{{ item.name }}</text>

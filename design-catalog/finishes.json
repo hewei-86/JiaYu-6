@@ -1,0 +1,123 @@
+{
+  "meta": {
+    "gloss": {
+      "label": "亮面",
+      "hint": "通透光泽"
+    },
+    "cat": {
+      "label": "猫眼",
+      "hint": "磁光流线"
+    },
+    "matte": {
+      "label": "磨砂",
+      "hint": "绒雾质感"
+    },
+    "french": {
+      "label": "法式",
+      "hint": "柔和微笑线"
+    },
+    "chrome": {
+      "label": "镜面",
+      "hint": "金属偏光"
+    },
+    "pearl": {
+      "label": "贝母",
+      "hint": "珠光云母"
+    },
+    "glitter": {
+      "label": "碎钻",
+      "hint": "细闪星河"
+    }
+  },
+  "order": [
+    "gloss",
+    "cat",
+    "matte",
+    "french",
+    "chrome",
+    "pearl",
+    "glitter"
+  ],
+  "magnets": [
+    {
+      "name": "经典斜光",
+      "kind": 0,
+      "x": 50,
+      "y": 50,
+      "angle": 128,
+      "width": 32,
+      "strength": 94,
+      "density": 55
+    },
+    {
+      "name": "冰透",
+      "kind": 1,
+      "x": 50,
+      "y": 42,
+      "angle": 115,
+      "width": 58,
+      "strength": 70,
+      "density": 38
+    },
+    {
+      "name": "丝绒",
+      "kind": 2,
+      "x": 50,
+      "y": 48,
+      "angle": 154,
+      "width": 94,
+      "strength": 76,
+      "density": 78
+    },
+    {
+      "name": "银河",
+      "kind": 3,
+      "x": 50,
+      "y": 50,
+      "angle": 135,
+      "width": 48,
+      "strength": 90,
+      "density": 100
+    },
+    {
+      "name": "月牙",
+      "kind": 4,
+      "x": 50,
+      "y": 38,
+      "angle": 180,
+      "width": 42,
+      "strength": 90,
+      "density": 45
+    },
+    {
+      "name": "极光",
+      "kind": 5,
+      "x": 50,
+      "y": 50,
+      "angle": 132,
+      "width": 70,
+      "strength": 80,
+      "density": 58
+    },
+    {
+      "name": "水光",
+      "kind": 6,
+      "x": 50,
+      "y": 46,
+      "angle": 100,
+      "width": 62,
+      "strength": 85,
+      "density": 28
+    },
+    {
+      "name": "法式",
+      "kind": 7,
+      "x": 50,
+      "y": 16,
+      "angle": 180,
+      "width": 35,
+      "strength": 92,
+      "density": 62
+    }
+  ]
+}

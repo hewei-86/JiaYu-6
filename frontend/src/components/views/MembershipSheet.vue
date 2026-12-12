@@ -84,6 +84,8 @@ webCheckout = true
 // #endif
 
 function orderLabel(order: MembershipOrder) {
+  if (order.lifecycle === 'expired') return '已支付 · 会员已到期'
+  if (order.payment_method === 'simulation' && order.status === 'closed') return '模拟订单已过期'
   if (order.payment_method === 'simulation') return order.status === 'paid' ? '模拟支付成功' : '待模拟支付'
   if (order.status === 'paid') return '支付宝沙箱已支付'
   return order.status === 'closed' ? '沙箱订单已关闭' : '支付宝沙箱待支付'

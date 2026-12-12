@@ -5,7 +5,7 @@
       <view class="ornament-piece" :data-ornament-index="index" @tap.stop
         @touchstart.stop="touchStart($event, index)" @touchmove.stop.prevent="touchMove"
         @touchend.stop="touchEnd" @touchcancel.stop="cancel">
-        <OrnamentGlyph :kind="item.kind" />
+        <OrnamentGlyph :kind="item.kind" :tone="item.tone" :flip="item.flip" :tilt="editable && selected === index" />
       </view>
     </view>
   </view>
@@ -15,12 +15,14 @@
 import { getCurrentInstance, onBeforeUnmount, onMounted, watch } from 'vue'
 import { bound, ORNAMENT_EDGE } from '../data/ornaments'
 import type { NailOrnament } from '../types'
+import { setOrnamentDrag } from '../composables/useAppStore'
 import OrnamentGlyph from './OrnamentGlyph.vue'
 
 const props = defineProps<{ items: NailOrnament[]; editable?: boolean; selected?: number }>()
 const emit = defineEmits<{
   (e: 'select', index: number): void
   (e: 'move', index: number, x: number, y: number): void
+  (e: 'pinch', index:number, size:number, angle:number):void
   (e: 'drag-start'): void
 }>()
 const instance = getCurrentInstance()
@@ -43,7 +45,7 @@ function placement(item: NailOrnament) {
   return {
     left: item.x + '%',
     top: item.y + '%',
-    width: item.size + '%',
+    width: item.size * (1 - .12 * Math.pow((item.x - 50) / 42, 2)) + '%',
     height: item.size + '%',
     transform: `translate(-50%, -50%) rotate(${item.angle}deg)`,
   }
@@ -80,7 +82,7 @@ function start(point: Point | undefined, index: number) {
 }
 
 function updatePosition(drag: Drag) {
-  if (!drag.rect) return
+  if (!drag.rect || pinch) return
   const { left, top, width, height } = drag.rect
   const { latest, start, origin, index } = drag
   if (!drag.started && Math.hypot(latest.clientX - start.clientX, latest.clientY - start.clientY) < 3) return
@@ -92,6 +94,7 @@ function updatePosition(drag: Drag) {
   if (!item || (item.x === x && item.y === y)) return
   if (!drag.started) {
     drag.started = true
+    setOrnamentDrag(true)
     emit('drag-start')
   }
   emit('move', index, x, y)
@@ -111,6 +114,8 @@ function finish(point?: Point) {
 }
 
 function cancel() {
+  pinch = undefined
+  if (gesture?.started) setOrnamentDrag(false)
   gesture = null
   // #ifdef H5
   window.removeEventListener('mousemove', move)
@@ -128,8 +133,33 @@ function currentTouch(points: ArrayLike<Point>) {
 function touchStart(event: TouchInput, index: number) {
   if (!gesture || gesture.released) start(event.changedTouches[0] ?? event.touches[0], index)
 }
-function touchMove(event: TouchInput) { move(currentTouch(event.touches)) }
+let pinch: { distance:number; angle:number; item:NailOrnament } | undefined
+function touchMove(event: TouchInput) {
+  const drag = gesture
+  if (!drag) return
+  if (event.touches.length < 2) {
+    if (!pinch) move(currentTouch(event.touches))
+    return
+  }
+  const a = event.touches[0], b = event.touches[1]
+  const dx = b.clientX-a.clientX, dy = b.clientY-a.clientY
+  const distance = Math.hypot(dx,dy)
+  const angle = Math.atan2(dy,dx)*180/Math.PI
+  if (!pinch) {
+    pinch = { distance:Math.max(1,distance), angle, item:{...props.items[drag.index]} }
+    return
+  }
+  const size = bound(pinch.item.size*distance/pinch.distance,12,54)
+  const rotation = Math.round((pinch.item.angle+angle-pinch.angle+900)%360-180)
+  if (!drag.started) {
+    drag.started = true
+    setOrnamentDrag(true)
+    emit('drag-start')
+  }
+  emit('pinch',drag.index,size,rotation)
+}
 function touchEnd(event: TouchInput) {
+  if (pinch) return cancel()
   const point = currentTouch(event.changedTouches)
   if (point) finish(point)
 }
@@ -170,7 +200,7 @@ onBeforeUnmount(cancel)
 .ornament-piece { position: relative; width: 100%; }
 .editable .ornament-piece { pointer-events: auto; cursor: grab; touch-action: none; }
 .editable .ornament-piece:active { cursor: grabbing; }
-.selected { z-index: 1; }
+
 .selected .ornament-piece::before,
 .selected .ornament-piece::after {
   content: '';

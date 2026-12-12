@@ -23,6 +23,7 @@ export function recommendationIntent(query: string, hasRecentCards: boolean): 't
   if (NO_CARDS.test(query)) return 'text'
   if (CARD_POSITION.test(query)) return ALTERNATIVE.test(query) || SHOW_REFERENCE.test(query) ? 'recommend' : 'reference'
   if (hasRecentCards && REFINEMENT.test(query)) return 'recommend'
+  if (/^(?:奶茶|裸粉|酒红|豆沙|奶白|蓝色|红色|粉色|猫眼|法式|镜面|磨砂)(?:通勤|日常|婚礼|约会|短甲|长甲)(?:款)?$/.test(query.trim())) return 'recommend'
   if (NAIL_TOPIC.test(query) && CHOICE.test(query)) return 'recommend'
   return STYLE.test(query) && PREFERENCE.test(query) && !EXPLANATION.test(query) ? 'recommend' : 'text'
 }

@@ -1,3 +1,4 @@
+from app.clock import db_now
 from datetime import datetime
 
 from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
@@ -7,7 +8,7 @@ from .db import Base
 
 
 def utcnow() -> datetime:
-    return datetime.utcnow()
+    return db_now()
 
 
 class User(Base):
@@ -82,6 +83,7 @@ class Color(Base):
 
 
 class Look(Base):
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     __tablename__ = "looks"
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -382,3 +384,39 @@ class AuditLog(Base):
     ip: Mapped[str] = mapped_column(String(80), default="")
     user_agent: Mapped[str] = mapped_column(String(500), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+
+
+class AssistantRequest(Base):
+    __tablename__ = 'assistant_requests'
+    __table_args__ = (UniqueConstraint('thread_id','seq'),)
+    thread_id: Mapped[int] = mapped_column(ForeignKey('assistant_threads.id'),primary_key=True)
+    client_msg_id: Mapped[str] = mapped_column(String(96),primary_key=True)
+    seq: Mapped[int] = mapped_column(Integer)
+    digest: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(20))
+    model_request_id: Mapped[str] = mapped_column(String(64))
+    attempts: Mapped[int] = mapped_column(Integer,default=1)
+    failure: Mapped[str | None] = mapped_column(String(80))
+    started_at: Mapped[datetime] = mapped_column(DateTime,default=db_now)
+    question_id: Mapped[int | None] = mapped_column(Integer)
+    answer_id: Mapped[int | None] = mapped_column(Integer)
+
+from sqlalchemy import Index
+Index('ix_page_assistant_threads', AssistantThread.user_id, AssistantThread.status, AssistantThread.updated_at, AssistantThread.id)
+Index('ix_page_assistant_messages', AssistantMessage.thread_id, AssistantMessage.id)
+Index('ix_page_looks', Look.user_id, Look.updated_at, Look.id)
+Index('ix_page_direct_messages', DirectMessage.conversation_id, DirectMessage.read_at, DirectMessage.sender_id)
+Index('ix_page_posts', Post.status, Post.visibility, Post.featured, Post.created_at, Post.id)
+
+
+class IndexTask(Base):
+    __tablename__ = 'index_outbox'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    post_id: Mapped[int | None] = mapped_column(Integer)
+    obsolete: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    collection: Mapped[str | None] = mapped_column(String(64))
+    due: Mapped[datetime] = mapped_column(DateTime, default=db_now)
+    lease: Mapped[str | None] = mapped_column(String(32))
+    attempts: Mapped[int] = mapped_column(Integer,default=0)
+    error: Mapped[str | None] = mapped_column(String(100))
+    __table_args__ = (Index('ix_index_due','due','id'),Index('ix_index_post','post_id'))

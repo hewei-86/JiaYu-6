@@ -1,0 +1,26 @@
+[
+  {
+    "query": "你好",
+    "intent": "text",
+    "relevant": []
+  },
+  {
+    "query": "猫眼和镜面有什么区别？",
+    "intent": "text",
+    "relevant": []
+  },
+  {
+    "query": "通勤做什么美甲？",
+    "intent": "recommend",
+    "relevant": [
+      1
+    ]
+  },
+  {
+    "query": "奶茶通勤",
+    "intent": "recommend",
+    "relevant": [
+      1
+    ]
+  }
+]

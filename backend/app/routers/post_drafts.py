@@ -1,4 +1,5 @@
 from __future__ import annotations
+from app.clock import db_now
 
 import hashlib
 from datetime import datetime
@@ -8,7 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..community_index import sync_posts
+from ..community_index import enqueue, wake_index
 from ..config import settings
 from ..db import get_db
 from ..deps import get_current_user
@@ -85,7 +86,7 @@ def _apply(draft: PostDraft, payload: PostDraftRequest) -> None:
     draft.look_id = payload.look_id
     draft.source = payload.source
     draft.ai_job_id = payload.ai_job_id
-    draft.updated_at = datetime.utcnow()
+    draft.updated_at = db_now()
 
 
 @router.get("/post-drafts")
@@ -268,7 +269,9 @@ def publish_post_draft(
         db.add(TryonPublication(user_id=current.id, job_id=draft.ai_job_id, request_key="key:" + _publish_key(draft),
                                 post_id=post.id, draft_id=draft_id))
     _consume_draft(db, draft)
+    db.flush()
+    enqueue(db,post.id)
     db.commit()
+    background.add_task(wake_index.set)
     db.refresh(post)
-    background.add_task(sync_posts, post.id)
     return {"ok": True, "post": _post_payload(db, post, current), "draft_id": draft_id}

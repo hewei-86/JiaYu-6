@@ -260,10 +260,12 @@
 </template>
 
 <script setup lang="ts">
+import { useNailHistory } from '../../composables/useNailHistory'
 import { computed, getCurrentInstance, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { styles as magnetStyles, readMagnet } from '../../utils/magnet'
 import NailView from '../NailView.vue'
 import NailDetailView from '../NailDetailView.vue'
-import NailMaterialPicker from '../NailMaterialPicker.vue'
+import NailMaterialPicker from '../editor/MaterialPanel.vue'
 import FixedNailGallery from '../FixedNailGallery.vue'
 import FixedNailPreview from '../FixedNailPreview.vue'
 import OrnamentGlyph from '../OrnamentGlyph.vue'
@@ -303,8 +305,7 @@ const hands = ['left', 'right'] as const
 const layoutHand = ref<Hand>(s.selectedHand)
 const colorFamily = ref('all')
 const fixedPreview = ref<number | null>(null)
-const undoStack = ref<Look[]>([])
-const redoStack = ref<Look[]>([])
+const {snapshot,undo,redo,canUndo,canRedo} = useNailHistory(s,20)
 const detailOpen = ref(false)
 const openDecor = ref(false)
 const initialOrnament = ref<OrnamentKind>()
@@ -333,7 +334,7 @@ colorFamilies.splice(1, 0,
 const newColorCodes = new Set(NEW_COLORS.map(color => color.code))
 const atelierColorCodes = new Set(ATELIER_COLORS.map(color => color.code))
 const shapes = SHAPE_ORDER.map((id) => ({ id, ...SHAPE_META[id] }))
-const quickOrnaments: OrnamentKind[] = ['bead', 'crystal', 'chain', 'butterfly']
+const quickOrnaments: OrnamentKind[] = ['bead', 'crystal', 'chain', 'butterfly', 'flower', 'rays', 'bow', 'emerald']
 const visibleColors = computed(() => {
   if (colorFamily.value === 'all') return colors.value
   if (colorFamily.value === 'sample') {
@@ -358,6 +359,7 @@ const canvasHint = computed(() => {
   return '轻触甲片，进入精细编辑'
 })
 const finishLabel = computed(() => {
+  if (selectedColor.value.finish === 'cat') return magnetStyles[readMagnet(selectedColor.value.magnet)?.kind ?? 0] + '猫眼'
   const { material, finish, color } = selectedColor.value
   const name = material ? MATERIALS[material]?.color.name : undefined
   return name && name !== color.name ? name : FINISH_META[finish].label
@@ -367,8 +369,6 @@ const scopeHasMaterial = computed(() => {
   const targetHands = s.studioScope === 'five' ? [s.selectedHand] : hands
   return targetHands.some(hand => s.currentLook.hands[hand].some(nail => nail.material && !nail.fixedStyle))
 })
-const canUndo = computed(() => undoStack.value.length > 0)
-const canRedo = computed(() => redoStack.value.length > 0)
 const scopeHint = computed(() => {
   if (s.studioScope === 'single') return '当前甲片'
   if (s.studioScope === 'five') return s.selectedHand === 'right' ? '右手五指' : '左手五指'
@@ -551,28 +551,6 @@ function paletteStyle(hex: string) {
   }
 }
 
-function snapshot() {
-  undoStack.value.push(cloneLook(s.currentLook))
-  if (undoStack.value.length > 20) undoStack.value.shift()
-  redoStack.value = []
-}
-
-function undo() {
-  if (!undoStack.value.length) return
-  const previous = undoStack.value.pop()
-  if (!previous) return
-  redoStack.value.push(cloneLook(s.currentLook))
-  s.currentLook = previous
-}
-
-function redo() {
-  if (!redoStack.value.length) return
-  const next = redoStack.value.pop()
-  if (!next) return
-  undoStack.value.push(cloneLook(s.currentLook))
-  s.currentLook = next
-}
-
 function tapNail(hand: Hand, index: number) {
   if (drawerTab.value === 'layout' || fixedGalleryActive.value) app.selectNail(hand, index)
   else openNailDetail(hand, index)
@@ -645,8 +623,7 @@ function clearDesign() {
 }
 
 function completeDesign() {
-  app.saveDesignToWorks()
-  app.openDesignResult()
+  if (app.saveDesignToWorks()) app.openDesignResult()
 }
 </script>
 

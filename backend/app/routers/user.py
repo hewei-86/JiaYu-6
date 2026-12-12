@@ -1,16 +1,19 @@
 from __future__ import annotations
+from app.clock import db_now
 
 import base64
 from datetime import datetime
+import logging
+from typing import Literal
 from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile, status
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..community_index import public_works, sync_posts
+from ..community_index import public_works, enqueue, wake_index
 from ..config import settings
 from ..db import get_db
 from ..deps import get_current_user, get_optional_user
@@ -29,7 +32,17 @@ from ..serializers import comment_public, iso, look_public, post_public, user_pu
 from ..ai_tryon_service import public_media_url
 from .phone_auth import account_phone
 
+from ..services import design, publishing
+from ..repositories.looks import _look_from_client_key
+
 router = APIRouter(prefix=settings.api_prefix, tags=["user"])
+
+
+@router.post("/client-issues/{kind}")
+def client_issue(kind: Literal["offline","cloud","ai","image","storage","payment"],
+                 current: User = Depends(get_current_user)):
+    logging.getLogger(__name__).warning("client_issue category=%s user=%s",kind,current.id)
+    return {"ok": True}
 
 
 def _post_payload(db: Session, post: Post, viewer: User | None = None) -> dict:
@@ -298,24 +311,26 @@ def list_colors(
 
 
 @router.get("/looks")
-def list_looks(current: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    looks = db.query(Look).filter(Look.user_id == current.id, Look.status != "deleted").order_by(Look.updated_at.desc()).all()
+def list_looks(current: User = Depends(get_current_user), db: Session = Depends(get_db),
+               offset:int=0,limit:int=20,summary:bool=False):
+    from sqlalchemy.orm import defer
+    limit=max(1,min(limit,100))
+    query=db.query(Look).filter(Look.user_id == current.id, Look.status != "deleted")
+    if summary:
+        query=query.options(defer(Look.nails))
+    looks=query.order_by(Look.updated_at.desc(),Look.id.desc()).offset(max(0,offset)).limit(limit).all()
+    ids=[row.id for row in looks]
     published = dict(db.query(Post.look_id, func.max(Post.id)).filter(
         Post.user_id == current.id, Post.status == "published", Post.visibility == "public",
+        Post.look_id.in_(ids),
     ).group_by(Post.look_id).all())
-    keys = {key.look_id: key.client_key for key in db.query(LookClientKey).filter_by(user_id=current.id)}
+    keys = {key.look_id: key.client_key for key in db.query(LookClientKey).filter_by(user_id=current.id).filter(LookClientKey.look_id.in_(ids))}
     return {"looks": [
-        {**look_public(look), "client_key": keys.get(look.id), "published_post_id": published.get(look.id)}
+        {**look_public(look, summary=summary), "client_key": keys.get(look.id), "published_post_id": published.get(look.id)}
         for look in looks
     ]}
 
 
-def _look_from_client_key(db: Session, user_id: int, client_key: str) -> Look | None:
-    key = db.get(LookClientKey, (user_id, client_key))
-    look = db.get(Look, key.look_id) if key else None
-    if look and look.status == "deleted":
-        raise HTTPException(status_code=410, detail="作品已在其他设备删除")
-    return look
 
 
 @router.post("/looks", status_code=status.HTTP_201_CREATED)
@@ -324,34 +339,7 @@ def create_look(
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if payload.client_key:
-        existing = _look_from_client_key(db, current.id, payload.client_key)
-        if existing:
-            return {**look_public(existing), "reused": True}
-    look = Look(
-        user_id=current.id,
-        name=payload.name,
-        subtitle=payload.subtitle,
-        shape=payload.shape,
-        nails=payload.nails or {},
-        status="draft",
-        source="user",
-    )
-    db.add(look)
-    try:
-        if payload.client_key:
-            db.flush()
-            db.add(LookClientKey(user_id=current.id, client_key=payload.client_key, look_id=look.id))
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        if payload.client_key:
-            existing = _look_from_client_key(db, current.id, payload.client_key)
-            if existing:
-                return {**look_public(existing), "reused": True}
-        raise
-    db.refresh(look)
-    return look_public(look)
+    return design.create_look(db, current, payload)
 
 
 @router.get("/looks/{look_id}")
@@ -370,32 +358,12 @@ def update_look(
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    look = db.get(Look, look_id)
-    if not look or look.user_id != current.id or look.status == "deleted":
-        raise HTTPException(status_code=404, detail="作品不存在")
-    look.name = payload.name
-    look.subtitle = payload.subtitle
-    look.shape = payload.shape
-    if payload.nails is not None:
-        look.nails = payload.nails
-    posts = public_works(db).filter(Post.look_id == look.id).all()
-    for post, _ in posts:
-        post.embedding_status, post.indexed_at = "pending", None
-    db.commit()
-    background.add_task(sync_posts, *(post.id for post, _ in posts))
-    db.refresh(look)
-    return look_public(look)
+    return design.update_look(db, current, look_id, payload)
 
 
 @router.delete("/looks/{look_id}")
 def delete_look(look_id: int, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    look = db.get(Look, look_id)
-    if not look or look.user_id != current.id:
-        raise HTTPException(status_code=404, detail="作品不存在")
-    # 软删除：社区里已发布的帖子仍会保留，只是不再出现在「我的作品」
-    look.status = "deleted"
-    db.commit()
-    return {"ok": True, "look_id": look_id}
+    return design.delete_look(db, current, look_id)
 
 
 def _public_post_rows(db: Session, viewer: User | None):
@@ -420,12 +388,13 @@ def _public_post_row(row):
 
 @router.get("/posts")
 def list_posts(
+    offset:int=0,
     limit: int = Query(default=20, ge=1, le=50),
     viewer: User | None = Depends(get_optional_user),
     db: Session = Depends(get_db),
 ):
     rows = (_public_post_rows(db, viewer)
-            .order_by(Post.featured.desc(), Post.created_at.desc(), Post.id.desc()).limit(limit).all())
+            .order_by(Post.featured.desc(), Post.created_at.desc(), Post.id.desc()).offset(max(0,offset)).limit(limit).all())
     return {"posts": [_public_post_row(row) for row in rows]}
 
 
@@ -455,47 +424,15 @@ def create_post(
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if payload.look_id:
-        look = db.get(Look, payload.look_id)
-        if not look or look.user_id != current.id:
-            raise HTTPException(status_code=404, detail="款式不存在")
-    else:
-        look = Look(
-            user_id=current.id,
-            name=payload.name,
-            subtitle=payload.subtitle,
-            shape=payload.shape,
-            nails=payload.nails or {},
-            status="published",
-            source="user",
-        )
-        db.add(look)
-        db.flush()
-    look.status = "published"
-    images = [url for url in (payload.images or []) if isinstance(url, str) and url.strip()][:9]
-    post = Post(
-        user_id=current.id,
-        look_id=look.id,
-        title=payload.title.strip(),
-        caption=payload.caption.strip(),
-        tags=payload.tags[:8],
-        cover_url=images[0] if images else None,
-        images=images,
-        status="published",
-        visibility="public",
-        embedding_status="pending",
-    )
-    db.add(post)
-    db.commit()
-    db.refresh(post)
-    background.add_task(sync_posts, post.id)
+    post = publishing.publish(db, current, payload)
+    background.add_task(wake_index.set)
     return _post_payload(db, post, current)
 
 
 @router.get("/users/me/favorites")
 def list_favorites(
     current: User = Depends(get_current_user), db: Session = Depends(get_db),
-    limit: int = Query(30, ge=1, le=100), before: int | None = Query(None, ge=1),
+    limit: int = Query(20, ge=1, le=100), before: int | None = Query(None, ge=1),
 ):
     query = _public_post_rows(db, current).filter(Favorite.id.is_not(None))
     if before is not None:
@@ -592,9 +529,9 @@ def create_tryon_job(
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if current.generation_quota <= 0:
-        raise HTTPException(status_code=429, detail="今日生成额度已用完")
-    now = datetime.utcnow()
+    if not settings.demo_login_enabled:
+        raise HTTPException(410, "演示试戴已关闭，请使用 AI 试戴")
+    now = db_now()
     job = TryonJob(
         user_id=current.id,
         hand_asset_url=payload.hand_asset_url,
@@ -607,8 +544,8 @@ def create_tryon_job(
         started_at=now,
         finished_at=now,
     )
-    current.generation_quota -= 1
-    db.add(job)
+    from ..membership_service import charge_tryon_quota
+    charge_tryon_quota(db, current, job)
     db.commit()
     db.refresh(job)
     return {

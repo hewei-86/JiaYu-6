@@ -1,4 +1,5 @@
 from __future__ import annotations
+from app.clock import db_now
 
 import base64
 import hashlib
@@ -22,7 +23,7 @@ from ..ai_tryon_service import (
     run_ai_tryon_job,
     save_input_image,
 )
-from ..community_index import sync_posts
+from ..community_index import enqueue, wake_index
 from ..config import settings
 from ..db import get_db
 from ..deps import get_current_user
@@ -33,6 +34,9 @@ from ..serializers import iso, look_public, post_public
 from ..tryon_design import render_design_reference
 from .post_drafts import DRAFT_LIMIT, _draft_public
 
+from ..repositories.accounts import _submitted_job
+from ..services import quota
+
 router = APIRouter(prefix="/api/v1/ai-tryon", tags=["ai-tryon"])
 
 
@@ -41,6 +45,7 @@ def _job_view(job: TryonJob) -> dict:
     return {
         "id": job.id,
         "status": job.status,
+        "queued": job.status=="submitted",
         "provider": job.provider,
         "title": title[:80] if isinstance(title, str) and title.strip() else "AI 试戴",
         "error_message": job.error_message,
@@ -57,35 +62,17 @@ def _owned_job(db: Session, user: User, job_id: int) -> TryonJob:
     return job
 
 
-def _submitted_job(db: Session, user_id: int, key: str, *, locked: bool = False) -> TryonJob | None:
-    query = select(TryonJob).join(TryonRequestKey, TryonRequestKey.job_id == TryonJob.id).where(
-        TryonRequestKey.user_id == user_id, TryonRequestKey.request_key == key,
-    )
-    return db.scalar(query.with_for_update() if locked else query)
 
 
 def _submit_job(
     db: Session, current: User, job: TryonJob, tasks: BackgroundTasks, key: str | None,
 ) -> dict:
-    if key:
-        lock_account(db, current.id)
-        existing = _submitted_job(db, current.id, key, locked=True)
-        if existing:
-            db.refresh(current, with_for_update=True)
-            response = {**_job_view(existing), "remaining_quota": remaining_tryons(db, current)}
-            db.commit()
-            return response
-    balance = charge_tryon_quota(db, current, job)
-    if key:
-        db.add(TryonRequestKey(user_id=current.id, request_key=key, job_id=job.id))
-    db.commit()
-    db.refresh(job)
-    tasks.add_task(run_ai_tryon_job, job.id)
-    return {
-        **_job_view(job),
-        "remaining_quota": balance,
-        "note": "已提交即梦 Seedream 4.0（Ark），生成通常需要 20–60 秒。",
-    }
+    saved, balance, created = quota.submit(db, current, job, key)
+    response = {**_job_view(saved), "remaining_quota": balance}
+    if created:
+        tasks.add_task(run_ai_tryon_job, saved.id)
+        response["note"] = "已提交即梦 Seedream 4.0（Ark），生成通常需要 20–60 秒。"
+    return response
 
 
 def _saved_looks(db: Session, user_id: int, jobs: list[TryonJob]) -> dict[str, int]:
@@ -320,9 +307,11 @@ def publish_ai_tryon_result(
     db.add(post)
     db.flush()
     db.add(TryonPublication(user_id=current.id, job_id=job.id, request_key=key, post_id=post.id))
+    db.flush()
+    enqueue(db,post.id)
     db.commit()
+    background.add_task(wake_index.set)
     db.refresh(post)
-    background.add_task(sync_posts, post.id)
     return {
         "ok": True,
         "post": post_public(post, current, look, liked=False, favorited=False, comments=0),
@@ -357,7 +346,7 @@ def save_ai_tryon_draft(
             existing.caption = payload.caption.strip()
         if payload.tags:
             existing.tags = [tag.strip() for tag in payload.tags if tag.strip()][:8]
-        existing.updated_at = datetime.utcnow()
+        existing.updated_at = db_now()
         db.commit()
         db.refresh(existing)
         return {"draft": _draft_public(db, existing), "created": False}
@@ -400,7 +389,7 @@ def download_ai_tryon_result(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="结果文件已不存在")
     suffix = path.suffix or ".jpg"
     media_type = mimetypes.guess_type(path.name)[0] or "image/jpeg"
-    stamp = (job.finished_at or job.created_at or datetime.utcnow()).strftime("%Y%m%d")
+    stamp = (job.finished_at or job.created_at or db_now()).strftime("%Y%m%d")
     filename = f"jiayu-ai-{stamp}-{job.id}{suffix}"
     return FileResponse(
         path,

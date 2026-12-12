@@ -42,6 +42,21 @@ compose "$release_dir" "$release_tag" config --quiet
 compose "$release_dir" "$release_tag" build --pull api
 compose "$release_dir" "$release_tag" build --pull web
 compose "$release_dir" "$release_tag" build --pull admin
+# Capture the existing MySQL data before the first Alembic rollout.
+if [[ -n "$previous" && ! -f "$previous/backend/migrations/versions/s203.py" ]]; then
+  (
+    umask 077
+    mkdir -p "$deploy_root/backups"
+    snapshot=$(mktemp "$deploy_root/backups/pre-s203-${release_tag:0:12}.XXXXXX")
+    compose "$previous" "$previous_tag" exec -T mysql sh -ec '
+      MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump -uroot --single-transaction --quick --no-tablespaces --set-gtid-purged=OFF "$MYSQL_DATABASE"
+    ' | gzip -c > "$snapshot"
+    gzip -t "$snapshot"
+    gzip -dc "$snapshot" | grep '^CREATE TABLE ' > /dev/null
+    mv "$snapshot" "$snapshot.sql.gz"
+    echo 'Pre-migration MySQL backup verified'
+  )
+fi
 printf '%s\n' "$release_tag" > "$release_dir/commit.sha"
 if compose "$release_dir" "$release_tag" up --detach --no-build --wait --wait-timeout 180 &&
   smoke "$release_dir" "$release_tag"; then

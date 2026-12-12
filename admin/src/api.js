@@ -40,6 +40,8 @@ export async function request(path, options = {}) {
   if (!response.ok) {
     const error = new Error(data?.detail || `请求失败（${response.status}）`)
     error.status = response.status
+    const trace = response.headers.get('X-Request-ID')
+    if (trace && response.status >= 500) error.message += ' · 追踪编号 '+trace
     throw error
   }
   return data

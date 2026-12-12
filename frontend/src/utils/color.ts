@@ -63,7 +63,7 @@ export function nailSurface(hex: string, finish: Finish): Record<string, string>
 
   switch (finish) {
     case 'cat':
-      background = `linear-gradient(var(--light-angle, 128deg), ${darkest} 0%, ${hex} 43%, ${soft} 55%, ${darkest} 100%)`
+      background = `radial-gradient(ellipse 65% 84% at 44% 40%, ${hex} 24%, ${darkest} 100%)`
       break
     case 'chrome':
       background = `linear-gradient(118deg, ${lighten(hex, 0.46)} 0%, ${hex} 22%, ${darken(hex, 0.24)} 49%, ${lighten(hex, 0.34)} 67%, ${hex} 84%, ${lighten(hex, 0.18)} 100%)`

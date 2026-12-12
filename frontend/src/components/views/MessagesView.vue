@@ -51,6 +51,8 @@
         </view>
       </view>
     </view>
+
+      <button v-if="s.pages.chats" style="font-size:12px;color:#80593f" @tap="app.loadConversations(true)">加载更多</button>
   </scroll-view>
 </template>
 

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from app.clock import db_now
 
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from typing import Literal
@@ -42,32 +43,12 @@ from ..security import create_access_token, verify_password
 from ..serializers import audit_public, iso, look_public, user_public
 from .phone_auth import PhoneRequest, account_phone
 
+from ..repositories.accounts import _audit
+from ..services import quota
+
 router = APIRouter(prefix=f"{settings.api_prefix}/admin", tags=["admin"])
 
 
-def _audit(
-    db: Session,
-    admin: AdminUser,
-    request: Request,
-    action: str,
-    target_type: str = "",
-    target_id: str | int = "",
-    before: dict | None = None,
-    after: dict | None = None,
-) -> None:
-    ip, agent = client_meta(request)
-    db.add(
-        AuditLog(
-            admin_id=admin.id,
-            action=action,
-            target_type=target_type,
-            target_id=str(target_id),
-            before_json=before,
-            after_json=after,
-            ip=ip,
-            user_agent=agent[:500],
-        )
-    )
 
 
 @router.post("/auth/login")
@@ -75,7 +56,7 @@ def admin_login(payload: AdminLoginRequest, request: Request, db: Session = Depe
     admin = db.query(AdminUser).filter(AdminUser.username == payload.username).first()
     if not admin or admin.status != "active" or not verify_password(payload.password, admin.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="账号或密码错误")
-    admin.last_login_at = datetime.utcnow()
+    admin.last_login_at = db_now()
     _audit(db, admin, request, "admin.login", "admin", admin.id)
     db.commit()
     return {
@@ -283,18 +264,17 @@ def user_membership(user_id: int, admin: AdminUser = Depends(get_current_admin),
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
     current = active_order(db, user_id, utcnow())
-    orders = db.query(MembershipOrder).filter_by(user_id=user_id).order_by(
+    from ..models import MembershipSandboxTrade
+    from .membership import order_view
+    orders = db.query(MembershipOrder, MembershipSandboxTrade).outerjoin(MembershipSandboxTrade).filter(
+        MembershipOrder.user_id == user_id).order_by(
         MembershipOrder.created_at.desc(), MembershipOrder.id.desc()
     ).limit(10).all()
     return {
         "free_remaining": user.generation_quota,
         "member_remaining": current.remaining_tryons if current else 0,
         "expires_at": iso(current.expires_at) if current else None,
-        "orders": [
-            {"id": order.id, "price_cents": order.price_cents, "paid_at": iso(order.paid_at),
-             "created_at": iso(order.created_at), "expires_at": iso(order.expires_at)}
-            for order in orders
-        ],
+        "orders": [order_view(order, trade) for order, trade in orders],
     }
 
 
@@ -306,26 +286,7 @@ def patch_user(
     admin: AdminUser = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    user = db.get(User, user_id)
-    if not user:
-        raise HTTPException(status_code=404, detail="用户不存在")
-    before = {"status": user.status, "generation_quota": user.generation_quota}
-    if payload.status is not None:
-        user.status = payload.status
-    if payload.generation_quota is not None:
-        user.generation_quota = payload.generation_quota
-    _audit(
-        db,
-        admin,
-        request,
-        "user.update",
-        "user",
-        user.id,
-        before=before,
-        after={"status": user.status, "generation_quota": user.generation_quota},
-    )
-    db.commit()
-    return {"ok": True, "user": {**user_public(user), "status": user.status, "generation_quota": user.generation_quota}}
+    return quota.update_user(db, user_id, payload, request, admin)
 
 
 @router.get("/posts")
@@ -420,9 +381,9 @@ def patch_post(
         before=before,
         after={"status": post.status, "featured": post.featured},
     )
-    db.commit()
     if payload.status is not None:
-        background.add_task(community_index.sync_posts, post_id)
+        community_index.enqueue(db, post_id)
+    db.commit()
     return {"ok": True, "id": post.id, "status": post.status, "featured": post.featured,
             "embedding_status": post.embedding_status}
 
@@ -565,9 +526,9 @@ def patch_report(
     report.handled_at = utcnow() if payload.status != "pending" else None
     _audit(db, admin, request, "report.update", "report", report.id, before=before,
            after={"status": report.status, "note": payload.note.strip(), "hide_target": payload.hide_target})
-    db.commit()
     if payload.hide_target and isinstance(target, Post):
-        background.add_task(community_index.sync_posts, target.id)
+        community_index.enqueue(db, target.id)
+    db.commit()
     return {"ok": True, "id": report.id, "status": report.status}
 
 
@@ -644,7 +605,7 @@ def rebuild_index(
         indexed, failed = community_index.rebuild_public_index(db)
     except community_index.INDEX_ERRORS:
         raise HTTPException(503, "无法连接社区向量索引，请稍后重试") from None
-    now = datetime.utcnow()
+    now = db_now()
     _audit(db, admin, request, "index.rebuild", "index", "community_posts",
            after={"count": indexed, "failed": failed})
     db.commit()
@@ -662,3 +623,55 @@ def audit_logs(
     total = query.count()
     logs = query.order_by(AuditLog.created_at.desc(), AuditLog.id.desc()).offset(offset).limit(limit).all()
     return {"logs": [audit_public(log) for log in logs], "total": total}
+
+
+@router.get('/index/inspection')
+def index_inspection(after:int=0, admin:AdminUser=Depends(get_current_admin), db:Session=Depends(get_db)):
+    return community_index.inspect_index(db,after)
+
+
+@router.post('/index/repair')
+def repair_index(request:Request, post_id:int|None=None, after:int=0,
+                 admin:AdminUser=Depends(get_current_admin), db:Session=Depends(get_db)):
+    if post_id is not None:
+        if not db.get(Post,post_id):
+            raise HTTPException(404,'帖子不存在')
+        community_index.enqueue(db,post_id)
+        result={'ids':[post_id]}
+    else:
+        result=community_index.inspect_index(db,after,True)
+    _audit(db,admin,request,'index.repair','index','community_posts',after=result)
+    db.commit()
+    return result
+
+
+@router.get('/metrics/tryon')
+def tryon_metrics(admin:AdminUser=Depends(get_current_admin),db:Session=Depends(get_db)):
+    jobs=db.query(TryonJob).filter(TryonJob.provider=='jimeng')
+    counts=dict(jobs.with_entities(TryonJob.status,func.count()).filter(
+        TryonJob.status.in_(['submitted','processing'])).group_by(TryonJob.status).all())
+    recent=jobs.with_entities(TryonJob.started_at,TryonJob.finished_at).filter(
+        TryonJob.started_at.is_not(None),TryonJob.finished_at.is_not(None)).order_by(TryonJob.id.desc()).limit(100)
+    durations=sorted((end-start).total_seconds() for start,end in recent)
+    return dict(queued=counts.get('submitted',0),processing=counts.get('processing',0),
+                sample_size=len(durations),p95_seconds=durations[(len(durations)*95-1)//100] if durations else None)
+
+
+@router.get("/metrics/system")
+def system_metrics(admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    from ..observability import summary
+    return summary(db)
+
+
+@router.post("/membership/orders/{order_id}/reconcile")
+def reconcile_membership(order_id: str, request: Request, admin: AdminUser = Depends(get_current_admin),
+                         db: Session = Depends(get_db)):
+    from .membership import reconcile_order
+    from ..models import MembershipOrder, MembershipSandboxTrade
+    row = db.query(MembershipOrder, MembershipSandboxTrade).join(MembershipSandboxTrade).filter(
+        MembershipOrder.id == order_id).first()
+    if not row or not settings.sandbox_payment_available(row[0].user_id):
+        raise HTTPException(404, "沙箱订单不存在")
+    def record():
+        _audit(db, admin, request, "membership.reconcile", "order", order_id)
+    return reconcile_order(db, *row, audit=record)

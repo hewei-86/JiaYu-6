@@ -7,6 +7,8 @@
     "build:h5": "uni build",
     "dev:mp-weixin": "uni -p mp-weixin",
     "build:mp-weixin": "uni build -p mp-weixin",
+    "postbuild:mp-weixin": "node scripts/mp-size.cjs --trim",
+    "size:mp-weixin": "node scripts/mp-size.cjs",
     "dev:app": "uni -p app",
     "build:app": "uni build -p app",
     "type-check": "vue-tsc --noEmit"

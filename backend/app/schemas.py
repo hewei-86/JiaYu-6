@@ -21,18 +21,86 @@ class NailDesignIn(BaseModel):
     decor: str = "none"
 
 
+from .design_catalog import CHARMS, EDGE, FINISHES, MAGNETS, MATERIAL_NAMES, ORNAMENT_LIMIT
+from pydantic import ConfigDict
+
+
+class DesignPart(BaseModel):
+    # Preserve unknown legacy metadata in the original dictionary after validation.
+    model_config = ConfigDict(strict=True, allow_inf_nan=False)
+
+
+class NailOrnamentSchema(DesignPart):
+    kind: Literal[tuple(CHARMS)]
+    x: float = Field(ge=EDGE, le=100-EDGE)
+    y: float = Field(ge=EDGE, le=100-EDGE)
+    size: float = Field(ge=12, le=54)
+    angle: float = Field(ge=-180, le=180)
+    group: int | None = Field(None, ge=1, le=2**53-1)
+    flip: bool = False
+    tone: Literal["rose", "silver", "gold"] | None = None
+
+
+Percent = Annotated[float, Field(ge=0, le=100)]
+
+
+class MagnetSchema(DesignPart):
+    kind: int = Field(0, ge=0, lt=len(MAGNETS))
+    x: Percent = 50
+    y: Percent = 50
+    angle: float = Field(128, ge=0, le=360)
+    width: float = Field(32, ge=10, le=100)
+    strength: Percent = 94
+    density: Percent = 55
+
+
+class Placement(DesignPart):
+    x: Percent
+    y: Percent
+    angle: float = Field(ge=-40, le=40)
+    size: float = Field(ge=75, le=125)
+
+
+FingerMap = dict[Literal["0","1","2","3","4"], Placement]
+
+
+class StudioLayoutSchema(DesignPart):
+    left: FingerMap = Field(default_factory=dict)
+    right: FingerMap = Field(default_factory=dict)
+
+
+class PolishSchema(DesignPart):
+    hex: str | None = Field(None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    name: str | None = Field(None, max_length=100)
+    code: str | None = Field(None, max_length=64)
+
+
+class NailDesignSchema(DesignPart):
+    color: PolishSchema | Annotated[str, Field(max_length=100)] | None = None
+    finish: Literal[tuple(FINISHES)] = "gloss"
+    material: Literal[tuple(MATERIAL_NAMES)] | None = None
+    decor: Literal["none","pearl","gold","star","line"] = "none"
+    line: Literal["none","french","sweep","cross","wave"] | None = None
+    magnet: MagnetSchema | None = None
+    ornaments: list[NailOrnamentSchema] | None = Field(None, max_length=ORNAMENT_LIMIT)
+    fixedStyle: str | None = Field(None, max_length=80)
+
+
+class HandDesigns(DesignPart):
+    left: list[NailDesignSchema] = Field(default_factory=list, max_length=5)
+    right: list[NailDesignSchema] = Field(default_factory=list, max_length=5)
+    studio_layout: StudioLayoutSchema | None = None
+
+
+class LookSnapshotSchema(DesignPart):
+    name: str | None = Field(None, max_length=100)
+    nails: HandDesigns | None = None
+    hands: HandDesigns | None = None
+    studioLayout: StudioLayoutSchema | None = None
+
+
 def validate_nail_hands(nails: dict) -> dict:
-    if not isinstance(nails, dict):
-        raise ValueError("nails must be an object")
-    for hand in ("left", "right"):
-        if hand not in nails:
-            continue
-        entries = nails[hand]
-        if not isinstance(entries, list) or any(
-            not isinstance(nail, dict) or ("finish" in nail and not isinstance(nail["finish"], str))
-            for nail in entries
-        ):
-            raise ValueError(f"{hand} must contain a list of nail designs with string finishes")
+    HandDesigns.model_validate(nails)
     return nails
 
 
@@ -40,6 +108,7 @@ NailHands = Annotated[dict, AfterValidator(validate_nail_hands)]
 
 
 class LookCreateRequest(BaseModel):
+    version: int | None = Field(default=None, ge=1, strict=True)
     name: str = Field(min_length=1, max_length=80)
     subtitle: str = ""
     shape: str = "almond"
@@ -84,12 +153,12 @@ class CommentCreateRequest(BaseModel):
 
 
 class AssistantMessageRequest(BaseModel):
+    client_msg_id: str | None = Field(default=None, pattern=r'^[a-zA-Z0-9_-]{1,96}$')
     content: str = Field(min_length=1, max_length=1000)
 
 
 def validate_snapshot(snapshot: dict) -> dict:
-    if snapshot.get("nails") is not None:
-        validate_nail_hands(snapshot["nails"])
+    LookSnapshotSchema.model_validate(snapshot)
     return snapshot
 
 
@@ -105,7 +174,21 @@ class TryonJobRequest(BaseModel):
 
 class AdminUserPatch(BaseModel):
     status: str | None = Field(default=None, pattern="^(active|disabled|deleted)$")
-    generation_quota: int | None = Field(default=None, ge=0, le=1000)
+    generation_quota: int | None = Field(default=None, ge=0, le=1000, strict=True)
+    operation: Literal['set','add','subtract'] = 'set'
+    expected_quota: int | None = Field(default=None, ge=0, strict=True)
+    reason: str = Field(default='', max_length=200)
+
+    @model_validator(mode='after')
+    def check_adjustment(self):
+        if 'generation_quota' in self.model_fields_set:
+            if self.generation_quota is None or not self.reason.strip():
+                raise ValueError('请填写调整次数与原因')
+            if self.operation == 'set' and self.expected_quota is None:
+                raise ValueError('请刷新原余额')
+            if self.operation != 'set' and not self.generation_quota:
+                raise ValueError('调整量须大于零')
+        return self
 
 
 class AdminPostPatch(BaseModel):

@@ -11,6 +11,9 @@ ARG PIP_INDEX_URL=https://pypi.org/simple
 RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -r requirements.txt
 
 COPY app ./app
+COPY cleanup_data.py ./
+COPY alembic.ini ./
+COPY migrations ./migrations
 
 EXPOSE 8000
 

@@ -3,10 +3,16 @@ from hashlib import sha256
 import logging
 from uuid import uuid4
 
+from app.observability import count as record_call, trace_headers
 import httpx
-from sqlalchemy import update
+from contextlib import contextmanager
+from datetime import timedelta
+from threading import Event, Thread
+from sqlalchemy import update, delete, select, or_, and_, func
+from .models import IndexTask
 from sqlalchemy.orm import Session
 
+from .budget import budget, remaining
 from .config import settings
 from .db import SessionLocal
 from .models import CommunityIndexPoint, Look, Post, utcnow
@@ -67,9 +73,11 @@ def _collection_url() -> str:
 
 
 def _embed(client: httpx.Client, texts: list[str]) -> list[list[float]]:
+    record_call("embedding")
     response = client.post(
         f"{settings.qwen_base_url.rstrip('/')}/embeddings",
-        headers={"Authorization": f"Bearer {settings.qwen_api_key.get_secret_value()}"},
+        headers={**trace_headers(), "Authorization": f"Bearer {settings.qwen_api_key.get_secret_value()}"},
+        timeout=remaining(8),
         json={"model": settings.community_embedding_model, "input": texts,
               "dimensions": settings.community_embedding_dimensions, "encoding_format": "float"},
     )
@@ -109,9 +117,9 @@ def semantic_points(query: str) -> list[tuple[int, int | str, str]]:
     if not enabled():
         return []
     try:
-        with httpx.Client(timeout=httpx.Timeout(5.0, connect=1.5)) as client:
+        with budget(5), httpx.Client(headers=trace_headers(), timeout=httpx.Timeout(remaining(5), connect=remaining(1.5))) as client:
             url = _collection_url()
-            collection = client.get(url)
+            collection = client.get(url,timeout=remaining(3))
             if collection.status_code == 404:
                 return []
             collection.raise_for_status()
@@ -120,7 +128,7 @@ def semantic_points(query: str) -> list[tuple[int, int | str, str]]:
             search = {"query": vector, "limit": size, "with_payload": True, "score_threshold": 0.35}
             hits, seen = [], set()
             for _ in range(3):
-                response = client.post(f"{url}/points/query", json=search)
+                response = client.post(f"{url}/points/query", json=search,timeout=remaining(3))
                 response.raise_for_status()
                 batch = response.json()["result"]["points"][:size]
                 for point in batch:
@@ -239,6 +247,12 @@ def _sync_batch(db: Session, client: httpx.Client, post_ids, *, collection_ready
                 updated_at=Post.updated_at))
             indexed += status == "indexed"
             failed += status == "failed"
+        cleanup = None
+        if obsolete:
+            cleanup = IndexTask(obsolete=list(obsolete),collection=_collection_name(),due=utcnow()+timedelta(minutes=2))
+            db.add(cleanup)
+            db.flush()
+            cleanup_id = cleanup.id
         db.commit()
         if obsolete:
             try:
@@ -246,6 +260,8 @@ def _sync_batch(db: Session, client: httpx.Client, post_ids, *, collection_ready
                                        json={"points": list(obsolete)})
                 if response.status_code != 404:
                     response.raise_for_status()
+                db.execute(delete(IndexTask).where(IndexTask.id==cleanup_id))
+                db.commit()
             except INDEX_ERRORS as error:
                 logger.warning("Community obsolete point cleanup failed (%s)", type(error).__name__)
         pending = retry
@@ -276,3 +292,89 @@ def rebuild_public_index(db: Session) -> tuple[int, int]:
             done, errors = _sync_batch(db, client, ids, collection_ready=True)
             indexed += done
             failed += errors
+
+
+wake_index = Event()
+
+
+def enqueue(db, *ids):
+    for post_id in set(ids):
+        db.add(IndexTask(post_id=post_id))
+
+
+def consume_one(db,client):
+    now=utcnow()
+    row=db.scalar(select(IndexTask).where(IndexTask.due<=now)
+                  .order_by(IndexTask.due,IndexTask.id).limit(1))
+    if not row:
+        db.rollback()
+        return False
+    task_id, post_id, obsolete, collection, attempt = row.id,row.post_id,row.obsolete,row.collection,row.attempts+1
+    token=uuid4().hex
+    claimed=db.execute(update(IndexTask).where(IndexTask.id==task_id,IndexTask.due<=now)
+                       .values(lease=token,due=now+timedelta(minutes=3),attempts=attempt))
+    db.commit()
+    if not claimed.rowcount:
+        return True
+    owned=and_(IndexTask.id==task_id,IndexTask.lease==token)
+    try:
+        if obsolete:
+            if collection != _collection_name():
+                raise ValueError('collection changed')
+            response=client.post(f"{_collection_url()}/points/delete",params={"wait":"true"},json={"points":obsolete})
+            if response.status_code!=404:
+                response.raise_for_status()
+        else:
+            _,failed=_sync_batch(db,client,[post_id])
+            if failed:
+                raise RuntimeError('index not confirmed')
+        db.execute(delete(IndexTask).where(owned))
+    except Exception as error:
+        db.rollback()
+        delay=min(3600,5*2**min(attempt-1,10))
+        logger.warning('Index task %s attempt %s failed: %s',task_id,attempt,type(error).__name__)
+        db.execute(update(IndexTask).where(owned).values(lease=None,error=type(error).__name__,
+                                                        due=utcnow()+timedelta(seconds=delay)))
+    db.commit()
+    return True
+
+
+def inspect_index(db, after, repair=False):
+    pointer=CommunityIndexPoint
+    visible=and_(Post.status=='published',Post.visibility=='public')
+    rows=db.query(Post.id).outerjoin(pointer,and_(pointer.post_id==Post.id,pointer.collection==_collection_name())).filter(
+        Post.id>after,or_(and_(visible,or_(pointer.point_id.is_(None),Post.embedding_status!='indexed')),
+                          and_(~visible,pointer.point_id.is_not(None)))).order_by(Post.id).limit(100).all()
+    ids=[r[0] for r in rows]
+    if repair and ids:
+        pending=set(db.scalars(select(IndexTask.post_id).where(IndexTask.post_id.in_(ids))))
+        enqueue(db,*(set(ids)-pending))
+        db.flush()
+    return dict(ids=ids,next_after=ids[-1] if len(ids)==100 else None,
+                pending=db.query(IndexTask).count(),failed=db.query(IndexTask).filter(IndexTask.error.is_not(None)).count())
+
+
+@contextmanager
+def index_worker():
+    stop=Event()
+    def poll():
+        with httpx.Client(timeout=httpx.Timeout(8,connect=2)) as client:
+            while not stop.is_set():
+                try:
+                    with SessionLocal() as db:
+                        if consume_one(db,client):
+                            continue
+                except Exception:
+                    logger.exception('Index worker iteration failed')
+                wake_index.wait(3)
+                wake_index.clear()
+    worker=Thread(target=poll,daemon=True,name='community-index')
+    if enabled():
+        worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        wake_index.set()
+        if worker.is_alive():
+            worker.join(timeout=2)

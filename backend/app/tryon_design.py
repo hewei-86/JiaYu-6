@@ -8,6 +8,7 @@ from typing import Any
 
 from PIL import Image, ImageColor, ImageDraw, ImageFont
 
+from .jewels import CHARMS, jewel, tint_jewel
 from .nail_materials import MATERIAL_NAMES, nail_texture
 
 FINGERS = (
@@ -15,15 +16,9 @@ FINGERS = (
     ("无名指", "RING"), ("小指", "PINKY"),
 )
 SHAPES = {"almond": "杏仁甲", "squoval": "方圆甲", "square": "方形甲", "coffin": "芭蕾甲"}
-FINISHES = {"gloss": "亮面", "cat": "猫眼", "matte": "磨砂", "french": "法式", "chrome": "镜面", "pearl": "珠光", "glitter": "细闪"}
+from .design_catalog import FINISHES
 LINES = {"french": "法式边", "sweep": "侧扫弧线", "cross": "交叉线", "wave": "波浪线"}
 DECORS = {"pearl": "珍珠", "gold": "金箔", "star": "星芒", "line": "细线"}
-CHARMS = {
-    "drop": "水滴钻", "gem": "方钻", "silver": "碎银箔", "chain": "细金链", "moon": "月牙",
-    "bow": "蝴蝶结", "shell": "贝壳片", "flower": "小花", "bead": "单颗珍珠",
-    "crystal": "圆切钻", "heart": "粉心钻", "stud": "金铆钉", "gold-foil": "香槟金箔", "star": "四芒星", "butterfly": "珠光蝴蝶",
-    "silver-ribbon": "银色细线",
-}
 PLATE_SIZE = (116, 212)
 FIXED_STYLES = {
     "ice-crystal": "冰晶银蓝镶钻",
@@ -54,7 +49,7 @@ def _nails_for(snapshot: dict, hand: str) -> list[dict]:
 def _charms_for(nail: dict) -> list[dict]:
     items = nail.get("ornaments")
     return [
-        item for item in items[:5]
+        item for item in items[:12]
         if isinstance(item, dict) and _option(item.get("kind"), CHARMS)
     ] if isinstance(items, list) else []
 
@@ -140,7 +135,43 @@ def _draw_charm(draw: ImageDraw.ImageDraw, kind: str, x: float, y: float, radius
         draw.line(orient([(-.42, -.1), (0, -.53), (.46, -.19)]), fill="#FFFCF3", width=2)
 
 
-def _paint_nail(hex_color: str, finish: str, line: str, decor: str, charms: list[dict], material: str) -> Image.Image:
+def _paint_magnet(draw: ImageDraw.ImageDraw, raw: Any) -> None:
+    data = raw if isinstance(raw, dict) else {}
+
+    def value(key, default, limit=100):
+        number = data.get(key)
+        return number if type(number) in (int, float) and 0 <= number <= limit else default
+
+    kind = int(value("kind", 0, 7))
+    w, h = PLATE_SIZE
+    cx, cy = w * value("x", 50) / 100, h * value("y", 50) / 100
+    angle = (value("angle", 128, 360) - 180) * pi / 180
+    radius = max(3, h * value("width", 32) / 200)
+    power = value("strength", 94) / 100
+    rng = Random(37)
+    for i in range(int(44 * value("density", 55))):
+        x, y = rng.randrange(w), rng.randrange(h)
+        draw.point((x, y), fill=(255, 243, 237, rng.randrange(15, 108)))
+        if kind == 3 and i % 65 == 0:
+            draw.ellipse((x-1, y-1, x+1, y+1), fill=(243, 231, 255, 196))
+    for offset in range(-int(radius), int(radius)+1):
+        ratio = offset / radius
+        opacity = (1 - abs(ratio)) ** (3 if kind in (0, 3) else 1.4)
+        tint = (255, 242, 218)
+        if kind in (1, 3, 6):
+            tint = (204, 227, 255)
+        if kind == 5:
+            tint = (140, 255, 237) if ratio < 0 else (255, 176, 247)
+        points = []
+        for u in range(-w*2, w*2+1, 4):
+            v = offset
+            if kind in (4, 7):
+                v = offset * .24 + (-1 if kind == 4 else 1) * 65 * (u/w)**2
+            points.append((cx + u*cos(angle) - v*sin(angle), cy + u*sin(angle) + v*cos(angle)))
+        draw.line(points, fill=(*tint, int(155 * opacity * power)))
+
+
+def _paint_nail(hex_color: str, finish: str, line: str, decor: str, charms: list[dict], material: str, magnet: Any = None) -> Image.Image:
     width, height = PLATE_SIZE
     plate = Image.new("RGB", PLATE_SIZE, ImageColor.getrgb(hex_color))
     if material:
@@ -154,7 +185,7 @@ def _paint_nail(hex_color: str, finish: str, line: str, decor: str, charms: list
         opacity = {"gloss": 90, "pearl": 135, "chrome": 195}[finish]
         draw.rounded_rectangle((28, 24, 40, 154), radius=6, fill=(255, 247, 251, opacity))
     if finish == "cat":
-        draw.line((4, 145, 112, 69), fill=(255, 235, 201, 150), width=14)
+        _paint_magnet(draw, magnet)
     if finish == "french" or line == "french":
         draw.ellipse((-10, -80, width+10, 58), fill=(255, 246, 232, 220))
     line_points = {
@@ -175,7 +206,16 @@ def _paint_nail(hex_color: str, finish: str, line: str, decor: str, charms: list
         x = width * _percent(item.get("x"), 50) / 100
         y = height * _percent(item.get("y"), 47) / 100
         radius = width * max(12, min(54, _percent(item.get("size"), 24))) / 200
-        _draw_charm(draw, item["kind"], x, y, radius, item.get("angle"))
+        icon = jewel(item["kind"])
+        if item.get("flip") is True:
+            icon = icon.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        icon = tint_jewel(icon, item.get("tone"))
+        angle = item.get("angle")
+        if type(angle) in (float, int) and -180 <= angle <= 180:
+            icon = icon.rotate(-angle, Image.Resampling.BICUBIC)
+        size = round(radius * 2)
+        icon = icon.resize((size, size), Image.Resampling.LANCZOS)
+        plate.paste(icon, (round(x-radius), round(y-radius)), icon)
     return plate
 
 
@@ -208,7 +248,7 @@ def render_design_reference(snapshot: dict, hand: str, shape: str) -> tuple[byte
         decor = _option(nail.get("decor"), DECORS)
         material = _option(nail.get("material"), MATERIAL_NAMES)
         charms = _charms_for(nail)
-        canvas.paste(_paint_nail(hex_color, finish, line, decor, charms, material), (center - 58, 44), mask)
+        canvas.paste(_paint_nail(hex_color, finish, line, decor, charms, material, nail.get("magnet")), (center - 58, 44), mask)
         ornaments = [
             f"{CHARMS[item['kind']]}（从左{_percent(item.get('x'), 50):g}%，从甲尖{_percent(item.get('y'), 47):g}%）"
             for item in charms

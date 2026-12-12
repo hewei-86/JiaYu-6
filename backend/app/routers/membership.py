@@ -21,10 +21,18 @@ from ..serializers import iso
 router = APIRouter(prefix=f"{settings.api_prefix}/membership", tags=["membership"])
 
 
+ORDER_TTL = timedelta(minutes=30)
+
+
 def order_view(order: MembershipOrder, trade: MembershipSandboxTrade | None = None) -> dict:
+    now = utcnow()
+    expired = not trade and not order.paid_at and order.created_at + ORDER_TTL <= now
+    lifecycle = ("expired" if order.expires_at and order.expires_at <= now else "active") if order.paid_at else (
+        "closed" if expired or trade and trade.closed_at else "awaiting_payment")
     return {
         "id": order.id,
-        "status": "paid" if order.paid_at else "closed" if trade and trade.closed_at else "pending",
+        "lifecycle": lifecycle,
+        "status": "paid" if order.paid_at else "closed" if lifecycle == "closed" else "pending",
         "price_cents": order.price_cents,
         "created_at": iso(order.created_at),
         "paid_at": iso(order.paid_at),
@@ -80,6 +88,8 @@ def create_order(current: User = Depends(get_current_user), db: Session = Depend
         .order_by(MembershipOrder.created_at.desc()).limit(1).with_for_update()
     )
     criterion = MembershipSandboxTrade.order_id.is_not(None) if sandbox else MembershipSandboxTrade.order_id.is_(None)
+    if not sandbox:
+        query = query.where(MembershipOrder.created_at > now - ORDER_TTL)
     existing = db.execute(query.where(criterion, MembershipSandboxTrade.closed_at.is_(None))).first()
     order, trade = existing if existing else (None, None)
     if order is None:
@@ -111,6 +121,8 @@ def simulate_payment(
         raise HTTPException(404, detail="会员订单不存在")
     if order.paid_at is None:
         now = utcnow()
+        if order.created_at + ORDER_TTL <= now:
+            raise HTTPException(409, "模拟订单已过期，请重新下单")
         if active_order(db, current.id, now, lock=True):
             raise HTTPException(409, detail="会员有效期内暂不能重复购买")
         order.paid_at = now
@@ -169,6 +181,8 @@ def apply_sandbox_payment(db: Session, payload: dict, *, notification: bool, exp
     except (InvalidOperation, ValueError):
         raise HTTPException(409, "支付宝支付金额不匹配") from None
     payment_status = payload.get("trade_status")
+    if payment_status not in {"TRADE_SUCCESS", "TRADE_FINISHED", "WAIT_BUYER_PAY", "TRADE_CLOSED"}:
+        raise HTTPException(409, "未知的支付宝交易状态")
     if payment_status in {"TRADE_SUCCESS", "TRADE_FINISHED"}:
         trade_no = payload.get("trade_no")
         if not isinstance(trade_no, str) or not 1 <= len(trade_no) <= 64 or (trade.trade_no and trade.trade_no != trade_no):
@@ -196,6 +210,11 @@ def apply_sandbox_payment(db: Session, payload: dict, *, notification: bool, exp
 @router.post("/orders/{order_id}/alipay-query")
 def query_alipay_payment(order_id: str, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
     order, trade = _sandbox_order(db, current.id, order_id)
+    return reconcile_order(db, order, trade)
+
+
+def reconcile_order(db, order, trade, *, audit=None):
+    order_id = order.id
     if order.paid_at or trade.closed_at:
         return order_view(order, trade)
     db.rollback()
@@ -203,9 +222,15 @@ def query_alipay_payment(order_id: str, current: User = Depends(get_current_user
         payload = alipay_sandbox.query_trade(order_id)
     except alipay_sandbox.SandboxError as exc:
         raise HTTPException(502, str(exc)) from None
+    if audit:
+        audit()
     if payload:
         order = apply_sandbox_payment(db, payload, notification=False, expected_order_id=order_id)
         trade = db.get(MembershipSandboxTrade, order_id)
+    else:
+        db.commit()
+        db.refresh(order)
+        db.refresh(trade)
     return order_view(order, trade)
 
 

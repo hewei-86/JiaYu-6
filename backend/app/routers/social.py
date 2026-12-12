@@ -1,4 +1,5 @@
 from __future__ import annotations
+from app.clock import db_now
 
 from datetime import datetime
 
@@ -80,6 +81,7 @@ def _conversation_or_404(db: Session, conversation_id: int, me_id: int) -> Conve
 
 @router.get("/conversations")
 def list_conversations(
+    offset: int = 0, limit: int = 20,
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -93,11 +95,16 @@ def list_conversations(
         .filter(or_(Conversation.user_low_id == current.id, Conversation.user_high_id == current.id))
         # 只进过私信页、还没说过话的空会话不进消息列表
         .filter(has_message)
-        .order_by(Conversation.last_message_at.desc())
+        .order_by(Conversation.last_message_at.desc(),Conversation.id.desc()).offset(max(0,offset)).limit(max(1,min(limit,100)))
         .all()
     )
+    peers = {u.id:user_public(u) for u in db.query(User).filter(User.id.in_([_peer_id(c,current.id) for c in rows]))}
+    unread = dict(db.query(DirectMessage.conversation_id,func.count(DirectMessage.id)).filter(
+        DirectMessage.conversation_id.in_([c.id for c in rows]),DirectMessage.sender_id!=current.id,
+        DirectMessage.read_at.is_(None)).group_by(DirectMessage.conversation_id).all())
     return {
-        "conversations": [_conversation_public(db, item, current.id) for item in rows],
+        "conversations": [dict(id=c.id,peer=peers.get(_peer_id(c,current.id)),last_message=c.last_message,
+                               last_message_at=iso(c.last_message_at),unread_count=unread.get(c.id,0)) for c in rows],
         "unread_total": int(
             db.query(func.count(DirectMessage.id))
             .join(Conversation, Conversation.id == DirectMessage.conversation_id)
@@ -130,7 +137,7 @@ def open_conversation(
         .first()
     )
     if not conversation:
-        conversation = Conversation(user_low_id=low, user_high_id=high, last_message="", last_message_at=datetime.utcnow())
+        conversation = Conversation(user_low_id=low, user_high_id=high, last_message="", last_message_at=db_now())
         db.add(conversation)
         db.commit()
         db.refresh(conversation)
@@ -141,7 +148,7 @@ def open_conversation(
 def list_messages(
     conversation_id: int,
     after_id: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, ge=1, le=100),
+    limit: int = Query(default=20, ge=1, le=100),
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -190,7 +197,7 @@ def send_message(
     )
     db.add(message)
     conversation.last_message = preview
-    conversation.last_message_at = datetime.utcnow()
+    conversation.last_message_at = db_now()
     db.commit()
     db.refresh(message)
     return _message_public(db, message, current.id)
@@ -204,7 +211,7 @@ def mark_read(
     through_id: int | None = None,
 ):
     conversation = _conversation_or_404(db, conversation_id, current.id)
-    now = datetime.utcnow()
+    now = db_now()
     unread = db.query(DirectMessage).filter(
         DirectMessage.conversation_id == conversation.id,
         DirectMessage.sender_id != current.id,

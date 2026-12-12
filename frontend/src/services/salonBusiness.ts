@@ -19,7 +19,7 @@ export interface SalonApplication extends SalonMerchant {
 export interface SalonConsultation {
   id: number
   merchant: SalonMerchant
-  status: 'pending' | 'quoted' | 'confirmed' | 'closed'
+  status: 'pending' | 'quoted' | 'confirmed' | 'closed' | 'waiting' | 'servicing' | 'completed' | 'customer_cancelled' | 'merchant_cancelled' | 'no_show'
   as_merchant: boolean
   merchant_active: boolean
   reference_title: string
@@ -47,10 +47,10 @@ export const salonApi = {
   application: () => apiRequest<SalonApplication | null>(`${base}/application`),
   apply: (data: Omit<SalonMerchant, 'id'>) =>
     apiRequest<SalonApplication>(`${base}/application`, { method: 'PUT', data }),
-  consultations: (side: 'merchant' | 'customer') =>
-    apiRequest<SalonConsultation[]>(`${base}/consultations?side=${side}`),
+  consultations: (side: 'merchant' | 'customer',offset=0) =>
+    apiRequest<SalonConsultation[]>(`${base}/consultations?side=${side}&offset=${offset}`),
   create: (data: Record<string, unknown>) =>
     apiRequest<SalonConsultation>(`${base}/consultations`, { method: 'POST', data }),
-  action: (id: number, action: 'quote' | 'confirm' | 'close', data: Record<string, unknown>) =>
+  action: (id: number, action: 'quote' | 'confirm' | 'close' | 'transition', data: Record<string, unknown>) =>
     apiRequest<SalonConsultation>(`${base}/consultations/${id}/${action}`, { method: 'POST', data }),
 }

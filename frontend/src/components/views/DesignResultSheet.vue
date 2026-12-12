@@ -5,7 +5,7 @@
       <view class="result-top">
         <view class="result-mark">✦</view>
         <view class="result-heading-copy">
-          <text class="result-kicker">YOUR TEN FINGERS, COMPLETE</text>
+          <text class="result-kicker" @tap="app.retryLook(look.id)">{{ app.lookSaveLabel(look.id) }}</text>
           <text class="result-title">你的十指，完成了。</text>
         </view>
         <button class="result-close ui-icon-button" aria-label="关闭设计结果" hover-class="none" @tap="app.closeDesignResult">×</button>
@@ -78,8 +78,7 @@ function saveName() {
   if (!name || name === look.value.name) return
   look.value.name = name
   draftName.value = name
-  app.saveCurrentLook(false)
-  app.showToast('作品名称已保存')
+  app.saveCurrentLook(true)
 }
 const shapeLabel = computed(() => `${SHAPE_META[look.value.shape].label}甲`)
 const colorCount = computed(() => {

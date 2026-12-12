@@ -85,6 +85,37 @@ class MembershipTests(TestCase):
                 router.create_order(self.user, self.db)
             self.assertEqual(blocked.exception.status_code, 404)
 
+    def test_reconcile_and_replay(self):
+        from app.routers.admin import reconcile_membership
+        from app.models import AdminUser, AuditLog
+        from fastapi import Request
+        _, router = self.modules()
+        with patch.dict(vars(settings), dict(environment="development",alipay_sandbox_enabled=True,
+                alipay_app_id="test", alipay_seller_id="test",alipay_private_key_file="test",alipay_public_key_file="test")):
+            order=router.create_order(self.user,self.db)
+            admin=AdminUser(username="staff",password_hash="unused")
+            self.db.add(admin)
+            self.db.commit()
+            request=Request({"type":"http","headers":[]})
+            payload=dict(out_trade_no=order["id"],total_amount="12.90",trade_status="TRADE_SUCCESS",trade_no="example")
+            with patch.object(router.alipay_sandbox,"query_trade",return_value=payload) as provider:
+                first=reconcile_membership(order["id"],request,admin,self.db)
+                again=reconcile_membership(order["id"],request,admin,self.db)
+                self.assertEqual(first,again)
+                self.assertEqual(first["lifecycle"],"active")
+                provider.assert_called_once()
+                self.assertEqual(self.db.query(AuditLog).count(),1)
+                self.assertEqual(router.get_membership(self.user,self.db)["member_remaining"],20)
+
+    def test_simulated_order_expiry(self):
+        _, router = self.modules()
+        with self.enable_simulation():
+            old=router.create_order(self.user,self.db)
+            with patch.object(router,"utcnow",return_value=router.utcnow()+timedelta(minutes=31)):
+                with self.assertRaises(HTTPException): router.simulate_payment(old["id"],self.user,self.db)
+                self.db.rollback()
+                self.assertNotEqual(old["id"],router.create_order(self.user,self.db)["id"])
+
     def test_sandbox_payment_validates_amount_and_is_idempotent(self):
         service, router = self.modules()
         configured = {

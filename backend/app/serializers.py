@@ -9,7 +9,8 @@ AVATAR_TONES = ["#A87565", "#6E7B83", "#705448", "#7A846D", "#71343E", "#B97D77"
 
 
 def iso(value: datetime | None) -> str | None:
-    return value.isoformat() + "Z" if value else None
+    from .clock import iso_utc
+    return iso_utc(value)
 
 
 def user_public(user: User) -> dict:
@@ -26,14 +27,15 @@ def user_public(user: User) -> dict:
     }
 
 
-def look_public(look: Look) -> dict:
+def look_public(look: Look, *, summary=False) -> dict:
     return {
         "id": look.id,
+        "version": getattr(look, "version", None) or 1,
         "user_id": look.user_id,
         "name": look.name,
         "subtitle": look.subtitle,
         "shape": look.shape,
-        "nails": look.nails,
+        **({} if summary else {"nails": look.nails}),
         "cover_url": look.cover_url,
         "status": look.status,
         "source": look.source,

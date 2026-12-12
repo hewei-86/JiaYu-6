@@ -13,7 +13,8 @@ MEMBERSHIP_TRYONS = 20
 
 
 def utcnow() -> datetime:
-    return datetime.now(UTC).replace(tzinfo=None)
+    from .clock import db_now
+    return db_now()
 
 
 def lock_account(db: Session, user_id: int) -> None:
@@ -92,3 +93,19 @@ def refund_tryon_quota(db: Session, job: TryonJob) -> None:
         )
     else:
         db.execute(update(User).where(User.id == job.user_id).values(generation_quota=User.generation_quota + 1))
+
+
+def adjust_free_quota(db, user, payload):
+    lock_account(db, user.id)
+    db.refresh(user, with_for_update=True)
+    before = user.generation_quota
+    if payload.operation == 'set':
+        if payload.expected_quota != before:
+            raise HTTPException(409, '余额已变化，请刷新后重试')
+        target = payload.generation_quota
+    else:
+        target = before + (1 if payload.operation == 'add' else -1) * payload.generation_quota
+    if not 0 <= target <= 1000:
+        raise HTTPException(422, '调整后余额必须在 0 至 1000 之间')
+    user.generation_quota = target
+    return before

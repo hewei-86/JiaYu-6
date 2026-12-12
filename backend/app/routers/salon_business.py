@@ -17,12 +17,16 @@ from ..salon_models import Consultation, Merchant, SalonQuote, SalonReservedTime
 from ..serializers import iso
 from .admin import _audit
 
+from ..repositories.booking import _access, _latest_quote
+from ..services import booking
+from ..services.booking import _future, LOCAL_TIME
+
 router = APIRouter(prefix=settings.api_prefix, tags=["salon-business"])
 Db = Annotated[Session, Depends(get_db)]
 Customer = Annotated[User, Depends(get_current_user)]
 Admin = Annotated[AdminUser, Depends(get_current_admin)]
 # The first rollout serves merchants in mainland China.
-LOCAL_TIME = timezone(timedelta(hours=8))
+
 
 
 class Input(BaseModel):
@@ -91,8 +95,6 @@ class CloseInput(Input):
     reason: str = Field(default="", max_length=200)
 
 
-def _future(when: datetime) -> bool:
-    return when > datetime.now(LOCAL_TIME).replace(tzinfo=None)
 
 
 def _merchant_view(merchant: Merchant, *, review=False) -> dict:
@@ -115,40 +117,30 @@ def _post(db: Session, post_id: int | None) -> Post | None:
     return None
 
 
-def _latest_quote(db: Session, consultation_id: int, *, lock=False) -> SalonQuote | None:
-    query = select(SalonQuote).where(SalonQuote.consultation_id == consultation_id).order_by(SalonQuote.id.desc()).limit(1)
-    return db.scalar(query.with_for_update() if lock else query)
 
 
-def _consultation_view(db: Session, item: Consultation, current: User) -> dict:
-    merchant = db.get(Merchant, item.merchant_id)
-    post = _post(db, item.post_id)
-    quote = _latest_quote(db, item.id)
+def _consultation_view(db: Session, item: Consultation, current: User, batch=None) -> dict:
+    if batch is None:
+        merchant = db.get(Merchant, item.merchant_id)
+        post = _post(db, item.post_id)
+        quote = _latest_quote(db, item.id)
+    else:
+        merchants, posts, quotes = batch
+        merchant, post, quote = merchants[item.merchant_id], posts.get(item.post_id), quotes.get(item.id)
     return {
         "id": item.id, "merchant": _merchant_view(merchant), "status": item.status,
         "as_merchant": merchant.owner_id == current.id, "merchant_active": merchant.status == "approved",
         "reference_title": item.reference_title,
         "reference_image": (post.cover_url or next(iter(post.images or []), None)) if post else None,
         "preferred_date": item.preferred_date, "budget": item.budget, "removal": item.removal,
-        "notes": item.notes, "close_reason": item.close_reason, "created_at": item.created_at + timedelta(hours=8),
+        "notes": item.notes, "close_reason": item.close_reason, "created_at": (item.created_at + timedelta(hours=8)).replace(tzinfo=LOCAL_TIME),
         "quote": None if not quote else {
             "id": quote.id, "price_min": quote.price_min, "price_max": quote.price_max,
-            "start_at": quote.start_at, "duration": quote.duration, "note": quote.note, "expired": not _future(quote.start_at),
+            "start_at": quote.start_at.replace(tzinfo=LOCAL_TIME), "duration": quote.duration, "note": quote.note, "expired": not _future(quote.start_at),
         },
     }
 
 
-def _access(db: Session, item_id: int, current: User, *, role=None, lock=False):
-    query = select(Consultation).where(Consultation.id == item_id)
-    item = db.scalar(query.with_for_update() if lock else query)
-    merchant_query = select(Merchant).where(Merchant.id == item.merchant_id) if item else None
-    merchant = db.scalar(merchant_query.with_for_update() if lock else merchant_query) if item else None
-    if not item or not merchant or not (
-        (role != "merchant" and item.customer_id == current.id)
-        or (role != "customer" and merchant.owner_id == current.id)
-    ):
-        raise HTTPException(404, "咨询不存在")
-    return item, merchant
 
 
 @router.get("/salon-business/application")
@@ -282,7 +274,8 @@ def create_consultation(payload: ConsultationInput, current: Customer, db: Db):
 
 
 @router.get("/salon-business/consultations")
-def list_consultations(current: Customer, db: Db, side: Literal["customer", "merchant"] = "customer"):
+def list_consultations(current: Customer, db: Db, side: Literal["customer", "merchant"] = "customer",
+                       offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1,le=100)] = 20):
     if side == "merchant":
         merchant = _owned_merchant(db, current.id)
         if not merchant:
@@ -292,8 +285,16 @@ def list_consultations(current: Customer, db: Db, side: Literal["customer", "mer
         scope = Consultation.customer_id == current.id
     query = select(Consultation).where(scope).order_by(
         (Consultation.status != "pending"), Consultation.id.desc(),
-    ).limit(100)
-    return [_consultation_view(db, item, current) for item in db.scalars(query)]
+    ).offset(offset).limit(limit)
+    rows = db.scalars(query).all()
+    if not rows:
+        return []
+    merchants = {m.id:m for m in db.scalars(select(Merchant).where(Merchant.id.in_({r.merchant_id for r in rows})))}
+    posts = {p.id:p for p in db.scalars(select(Post).where(Post.id.in_({r.post_id for r in rows if r.post_id}),
+                                                        Post.status=='published', Post.visibility=='public'))}
+    latest = select(func.max(SalonQuote.id)).where(SalonQuote.consultation_id.in_([r.id for r in rows])).group_by(SalonQuote.consultation_id)
+    quotes = {q.consultation_id:q for q in db.scalars(select(SalonQuote).where(SalonQuote.id.in_(latest)))}
+    return [_consultation_view(db, row, current, (merchants,posts,quotes)) for row in rows]
 
 
 @router.get("/salon-business/consultations/{item_id}")
@@ -319,24 +320,7 @@ def submit_quote(item_id: int, payload: QuoteInput, current: Customer, db: Db):
 
 @router.post("/salon-business/consultations/{item_id}/confirm")
 def confirm_quote(item_id: int, payload: ConfirmInput, current: Customer, db: Db):
-    item, merchant = _access(db, item_id, current, role="customer", lock=True)
-    quote = _latest_quote(db, item.id, lock=True)
-    if item.status == "confirmed" and quote and quote.id == payload.quote_id:
-        return _consultation_view(db, item, current)
-    if merchant.status != "approved" or item.status != "quoted" or not quote or quote.id != payload.quote_id:
-        raise HTTPException(409, "报价已变化，请刷新查看")
-    if not _future(quote.start_at):
-        raise HTTPException(409, "这份报价的到店时间已过")
-    db.add_all([
-        SalonReservedTime(merchant_id=merchant.id, consultation_id=item.id, start_at=quote.start_at + timedelta(minutes=offset))
-        for offset in range(0, quote.duration, 15)
-    ])
-    item.status = "confirmed"
-    try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(409, "这个时段已被预约，请商家重新报价") from exc
+    item = booking.confirm(db, current, item_id, payload)
     return _consultation_view(db, item, current)
 
 
@@ -348,4 +332,27 @@ def close_consultation(item_id: int, payload: CloseInput, current: Customer, db:
     item.status = "closed"
     item.close_reason = payload.reason
     db.commit()
+    return _consultation_view(db, item, current)
+
+
+class TransitionInput(ConfirmInput):
+    action: Literal["wait", "start", "finish", "cancel", "reschedule", "no_show"]
+    reason: str = Field(default="", max_length=200)
+    start_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def validate_slot(self):
+        if (self.action == "reschedule") != (self.start_at is not None):
+            raise ValueError("仅改期时必须填写新到店时间")
+        if self.start_at:
+            if self.start_at.tzinfo:
+                self.start_at = self.start_at.astimezone(LOCAL_TIME).replace(tzinfo=None)
+            if self.start_at.minute % 15 or self.start_at.second or self.start_at.microsecond:
+                raise ValueError("到店时间需按 15 分钟选择")
+        return self
+
+
+@router.post("/salon-business/consultations/{item_id}/transition")
+def change_booking(item_id: int, payload: TransitionInput, current: Customer, db: Db):
+    item = booking.transition(db, current, item_id, payload)
     return _consultation_view(db, item, current)

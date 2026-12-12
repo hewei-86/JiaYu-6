@@ -10,3 +10,4 @@ Pillow==13.0.0
 langchain==1.5.2
 langgraph==1.2.25
 pycryptodome==4.7.0
+alembic==1.16.5

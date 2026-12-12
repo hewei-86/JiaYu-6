@@ -279,7 +279,7 @@ onMounted(() => {
 watch(() => s.membershipOpen, (open) => { if (!open) void refreshQuota() })
 
 const statusText = computed(() => {
-  if (status.value === 'submitted') return '已提交 · 等待即梦'
+  if (status.value === 'submitted') return '已排队 · 等待生成'
   if (status.value === 'processing') return '即梦正在生成'
   if (status.value === 'succeeded') return '上手图已生成'
   if (status.value === 'failed') return '生成失败'

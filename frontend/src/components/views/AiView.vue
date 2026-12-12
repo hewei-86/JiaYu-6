@@ -158,7 +158,8 @@
 
         <view v-if="s.assistantSendingThreadId === activeThread.id" class="assistant-message-row typing-row">
           <view class="chat-avatar ai-avatar typing-avatar">✦</view>
-          <view class="typing-bubble">
+          <text v-if="s.assistantPreview" class="stream-preview">{{ s.assistantPreview }}</text>
+          <view v-else class="typing-bubble">
             <view class="typing-dot"></view>
             <view class="typing-dot delay-one"></view>
             <view class="typing-dot delay-two"></view>
@@ -200,7 +201,9 @@
           <text>历史同步失败</text>
           <text class="history-retry" @tap="app.loadAssistantHistory()">重试</text>
         </view>
-        <view v-if="s.threads.length" class="history-list">
+
+      <button v-if="s.pages.threads" style="font-size:12px;color:#80593f" @tap="app.loadAssistantHistory(false,true)">加载更多</button>
+      <view v-if="s.threads.length" class="history-list">
           <view
             v-for="thread in s.threads"
             :key="thread.id"
@@ -981,6 +984,7 @@ function formatDate(timestamp: number) {
   animation: soft-pulse 1.6s ease-in-out infinite;
 }
 
+.stream-preview { max-width:80%; padding:12px; line-height:1.65; white-space:pre-wrap; overflow-wrap:anywhere; background:#fffaf4; border-radius:16px; }
 .typing-bubble {
   display: inline-flex;
   flex-direction: row;

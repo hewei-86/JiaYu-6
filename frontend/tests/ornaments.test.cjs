@@ -26,9 +26,23 @@ test('every ornament is available in one group and survives saving and reloading
 })
 
 test('presets are editable saved pieces with distinct positions', () => {
-  deepEqual(ORNAMENT_PRESETS.map(preset => preset.id), ['pearl-cluster', 'tip-chain', 'ice-crystal'])
+  deepEqual(ORNAMENT_PRESETS.slice(-3).map(preset => preset.id), ['pearl-cluster', 'tip-chain', 'ice-crystal'])
+  ok(ORNAMENT_PRESETS.length === 13)
+  ok(Object.keys(ORNAMENTS).length === 80)
   for (const { items } of ORNAMENT_PRESETS) {
     deepEqual(readOrnaments(items), items)
     ok(new Set(items.map(item => `${item.x}:${item.y}`)).size === items.length)
   }
+})
+
+test('twelve layered pieces retain group, tone and mirror data with matching artwork', () => {
+  const { existsSync } = require('node:fs')
+  const { join } = require('node:path')
+  const items = Object.keys(ORNAMENTS).map(kind => {
+    for (const suffix of ['', '-gold', '-rose', '-silver']) {
+      ok(existsSync(join(__dirname, '../src/static/jewels', kind+suffix+'.png')))
+    }
+    return {kind, x:35, y:47, angle:-40, size:32, group:123, tone:'rose', flip:true}
+  })
+  deepEqual(readOrnaments(JSON.parse(JSON.stringify(items))), items.slice(0,12))
 })

@@ -1,10 +1,15 @@
 from __future__ import annotations
+from app.clock import db_now
 
 import json
 import logging
 import re
 from datetime import datetime
 
+from .budget import budget, remaining
+from contextvars import ContextVar
+from .assistant_requests import claim, finish
+from app.observability import count as record_call, trace_headers
 import httpx
 from fastapi import HTTPException
 from langchain.tools import tool
@@ -67,6 +72,8 @@ def recommendation_intent(query: str, has_recent_cards: bool) -> str:
     if CARD_POSITION.search(query):
         return "recommend" if ALTERNATIVE.search(query) or SHOW_REFERENCE.search(query) else "reference"
     if has_recent_cards and REFINEMENT.search(query):
+        return "recommend"
+    if re.fullmatch(r"(?:奶茶|裸粉|酒红|豆沙|奶白|蓝色|红色|粉色|猫眼|法式|镜面|磨砂)(?:通勤|日常|婚礼|约会|短甲|长甲)(?:款)?", query.strip()):
         return "recommend"
     if NAIL_TOPIC.search(query) and CHOICE.search(query):
         return "recommend"
@@ -249,6 +256,36 @@ def _message_public(message: AssistantMessage) -> dict:
     }
 
 
+stream_output = ContextVar("advisor_output", default=None)
+
+
+def _stream_qwen(url, headers, payload, output):
+    # Discard incomplete streams. The persisted answer is always authoritative.
+    chunks = []
+    size = 0
+    with httpx.stream("POST", url, headers=headers, json={**payload, "stream": True},
+                      timeout=httpx.Timeout(remaining(12), connect=remaining(4))) as response:
+        response.raise_for_status()
+        for line in response.iter_lines():
+            remaining(12)
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                return "".join(chunks).strip()
+            choices = json.loads(data).get("choices")
+            if not choices:
+                continue
+            text = choices[0]["delta"].get("content")
+            if isinstance(text, str) and text:
+                size += len(text)
+                if size > 8192:
+                    raise ValueError("response too large")
+                chunks.append(text)
+                output(text)
+    raise ValueError("incomplete stream")
+
+
 def _qwen_reply(
     query: str,
     history: list[AssistantMessage],
@@ -274,17 +311,22 @@ def _qwen_reply(
     messages.append({"role": "user", "content": query})
 
     try:
-        response = httpx.post(
-            f"{settings.qwen_base_url.rstrip('/')}/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}"},
-            json={
-                "model": settings.qwen_model,
-                "messages": messages,
-                "enable_thinking": False,
-                "max_tokens": 500,
-            },
-            timeout=httpx.Timeout(12.0, connect=4.0),
-        )
+        url = f"{settings.qwen_base_url.rstrip('/')}/chat/completions"
+        headers = {"Authorization": f"Bearer {api_key}", "X-Model-Request-Id": request_id.get(), **trace_headers()}
+        payload = {"model":settings.qwen_model,"messages":messages,"enable_thinking":False,"max_tokens":500}
+        output = stream_output.get()
+        if output and not chosen:
+            try:
+                record_call("advisor")
+                with budget(12):
+                    text = _stream_qwen(url, headers, payload, output)
+                    if text:
+                        return text
+            except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
+                logger.warning("Streaming unavailable: %s", type(exc).__name__)
+        record_call("advisor")
+        response = httpx.post(url, headers=headers, json=payload,
+                              timeout=httpx.Timeout(remaining(12), connect=remaining(4)))
         response.raise_for_status()
         content = response.json()["choices"][0]["message"]["content"]
         if isinstance(content, str) and content.strip():
@@ -296,7 +338,7 @@ def _qwen_reply(
         logger.warning("Qwen assistant request failed (%s)", type(error).__name__)
         return ""
     except (ValueError, KeyError, IndexError, TypeError):
-        pass
+        logger.warning("Malformed assistant response")
     logger.warning("Qwen assistant returned no usable message content")
     return ""
 
@@ -387,9 +429,34 @@ def _candidates(db, user_id, history, query, intent):
     return list({post.id: (post, look) for post, look in [*rows, *recent, *popular]}.values()), points
 
 
+request_id = ContextVar('assistant_request_id', default='')
+
+
 def create_reply(db: Session, thread: AssistantThread, body: AssistantMessageRequest) -> dict:
-    query = body.content.strip()
     thread_id, user_id = thread.id, thread.user_id
+    ticket = claim(db,thread_id,user_id,body)
+    meta = dict(seq=ticket.seq,client_msg_id=ticket.client_msg_id,model_request_id=ticket.model_request_id)
+    if ticket.status == 'done':
+        result = dict(title=db.get(AssistantThread,thread_id).title,
+                      user_message=_message_public(db.get(AssistantMessage,ticket.question_id)),
+                      assistant_message=_message_public(db.get(AssistantMessage,ticket.answer_id)))
+        db.commit()
+        return {**result, **meta}
+    token = request_id.set(ticket.model_request_id)
+    try:
+        with budget(20):
+            return {**_reply(db,thread_id,user_id,body,ticket), **meta}
+    except Exception as error:
+        db.rollback()
+        finish(db,ticket,'failed',failure=type(error).__name__[:80])
+        db.commit()
+        raise
+    finally:
+        request_id.reset(token)
+
+
+def _reply(db, thread_id, user_id, body, ticket):
+    query = body.content.strip()
     history = db.query(AssistantMessage).filter(AssistantMessage.thread_id == thread_id).order_by(
         AssistantMessage.id.desc()).limit(HISTORY_LIMIT).all()[::-1]
     last_assistant = next((message for message in reversed(history) if message.role == "assistant"), None)
@@ -397,11 +464,12 @@ def create_reply(db: Session, thread: AssistantThread, body: AssistantMessageReq
     rows, points = _candidates(db, user_id, history, query, intent) if intent != "text" else ([], {})
     db.close()  # Keep the loaded rows as snapshots and release the connection during generation.
     chosen = choose_works(rows, history, query, points) if rows else []
-    content = _qwen_reply(query, history, chosen) or _fallback_reply(query, intent, chosen)
+    generated = _qwen_reply(query, history, chosen)
+    content = generated or _fallback_reply(query, intent, chosen)
 
     active = db.execute(update(AssistantThread).where(
         AssistantThread.id == thread_id, AssistantThread.user_id == user_id, AssistantThread.status == "active",
-    ).values(updated_at=datetime.utcnow(), title=case(
+    ).values(updated_at=db_now(), title=case(
         (AssistantThread.title == "新的对话", query[:18]), else_=AssistantThread.title)))
     if not active.rowcount:
         db.rollback()
@@ -427,5 +495,7 @@ def create_reply(db: Session, thread: AssistantThread, body: AssistantMessageReq
         "user_message": _message_public(user_message),
         "assistant_message": _message_public(assistant),
     }
+    finish(db,ticket,"done",question_id=user_message.id,answer_id=assistant.id,
+           failure=ticket.failure if generated else 'model_unavailable_fallback')
     db.commit()
     return result

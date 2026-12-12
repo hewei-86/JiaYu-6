@@ -6,12 +6,7 @@ from random import Random
 from PIL import Image, ImageDraw, ImageFilter
 
 
-MATERIAL_NAMES = {
-    "shell-flakes": "裸粉碎贝母",
-    "champagne-flakes": "香槟彩虹闪粉",
-    "ice-silver": "冰晶银蓝",
-    "pearl-satin": "奶白珍珠缎光",
-}
+from .design_catalog import MATERIAL_NAMES
 TEXTURE_SIZE = (232, 424)
 
 

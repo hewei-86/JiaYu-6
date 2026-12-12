@@ -1,7 +1,11 @@
 <script setup lang="ts">
-import { onLaunch, onShow } from '@dcloudio/uni-app'
-import { useAppStore } from './composables/useAppStore'
+import { onLaunch, onShow, onHide } from '@dcloudio/uni-app'
+import { useAppStore, persistState } from './composables/useAppStore'
 
+onHide(() => { persistState() })
+// #ifdef H5
+if (typeof window !== 'undefined') window.addEventListener('pagehide', persistState)
+// #endif
 onLaunch(() => {
   const app = useAppStore()
   void app.bootstrapRemote()

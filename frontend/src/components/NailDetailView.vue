@@ -14,31 +14,7 @@
       </view>
     </view>
 
-    <view class="detail-stage">
-      <view class="detail-scope">
-        <button v-for="option in scopeOptions" :key="option.id" class="detail-scope-tab"
-          :class="{ active: s.studioScope === option.id }" :aria-pressed="s.studioScope === option.id"
-          @tap="switchScope(option.id)">{{ option.label }}</button>
-      </view>
-      <view class="stage-center">
-        <view class="detail-nail" :class="{ 'detail-nail-fixed': fixedStyle }" :style="{ transform: `scale(${zoom})` }">
-          <NailView :design="displayNail" :shape="s.currentLook.shape" variant="design" fill
-            :editable="panelTab === 'decor'" :selected-ornament="selectedOrnament"
-            @select-ornament="selectedOrnament = $event" @drag-start="snapshot" @move-ornament="moveOrnament" />
-        </view>
-      </view>
-      <view class="stage-bottom">
-        <view class="stage-caption">
-          <text class="stage-caption-title">{{ fixedStyle?.name ?? nail.color.name }}</text>
-          <text class="stage-caption-meta">{{ fixedStyle ? '固定款式' : `${nail.color.code} · ${finishLabel} · ${shapeLabel}` }}</text>
-        </view>
-        <view class="zoom-control">
-          <button class="zoom-btn" aria-label="缩小甲片" @tap="zoomOut">−</button>
-          <text>{{ Math.round(zoom * 100) }}%</text>
-          <button class="zoom-btn" aria-label="放大甲片" @tap="zoomIn">+</button>
-        </view>
-      </view>
-    </view>
+    <NailCanvas  />
 
     <view class="detail-panel">
       <view v-if="!fixedStyle" class="panel-tabs">
@@ -54,12 +30,7 @@
         </view>
       </view>
 
-      <view v-if="!fixedStyle && panelTab === 'decor'" class="charm-toolbar">
-        <button class="charm-add" :aria-expanded="charmTrayOpen" @tap="charmTrayOpen = !charmTrayOpen">
-          {{ charmTrayOpen ? '收起素材' : '＋ 添加饰品' }}
-        </button>
-        <text class="charm-count">{{ nail.ornaments?.length || 0 }} / {{ ORNAMENT_LIMIT }}</text>
-      </view>
+      <OrnamentToolbar  />
 
       <scroll-view scroll-y class="panel-scroll" :show-scrollbar="false">
         <view v-if="fixedStyle" class="fixed-detail">
@@ -92,47 +63,12 @@
           <view class="detail-color-tabs">
             <button class="material-chip" :class="{ active: colorPanel === 'polish' }" @tap="colorPanel = 'polish'">底胶与质感</button>
             <button class="material-chip" :class="{ active: colorPanel === 'material' }" @tap="colorPanel = 'material'">材质</button>
+            <button class="material-chip" :class="{ active: colorPanel === 'magnet' }" @tap="openMagnet">磁吸</button>
           </view>
-          <NailMaterialPicker v-if="colorPanel === 'material'" :selected="nail.material" :removable="Boolean(nail.material)"
+          <MagnetPanel v-if="colorPanel === 'magnet'" />
+          <NailMaterialPicker v-else-if="colorPanel === 'material'" :selected="nail.material" :removable="Boolean(nail.material)"
             @select="chooseMaterial" @remove="chooseMaterial()" />
-          <template v-else>
-            <view class="finish-head">
-              <text>质感</text>
-              <text class="panel-section-note">{{ finishLabel }}</text>
-            </view>
-            <scroll-view scroll-x class="finish-scroll" :show-scrollbar="false">
-              <view class="finish-row">
-                <view v-for="finish in finishes" :key="finish.id" class="finish-chip"
-                  :class="{ active: nail.finish === finish.id }" @tap="chooseFinish(finish.id)">
-                  {{ finish.label }}
-                </view>
-              </view>
-            </scroll-view>
-            <view class="panel-section-head">
-              <text>底胶</text>
-              <text class="panel-section-note">{{ visibleColors.length }} 色 · 单甲</text>
-            </view>
-            <scroll-view scroll-x class="detail-families" :show-scrollbar="false">
-              <view class="detail-family-row">
-                <button v-for="family in COLOR_FAMILY_ORDER" :key="family" class="material-chip"
-                  :class="{ active: colorFamily === family }" @tap="colorFamily = family">{{ COLOR_FAMILY_LABEL[family] }}</button>
-              </view>
-            </scroll-view>
-            <view class="color-grid">
-              <view
-                v-for="color in visibleColors"
-                :key="color.id"
-                class="color-cell"
-                :class="{ active: nail.color.code === color.code }"
-                @tap="chooseColor(color.id)"
-              >
-                <view class="color-swatch" :style="{ background: color.surface }">
-                  <view v-if="nail.color.code === color.code" class="color-check">✓</view>
-                </view>
-                <text class="color-code">{{ color.code }}</text>
-              </view>
-            </view>
-          </template>
+          <ColorPanel v-else />
         </template>
 
         <template v-else-if="panelTab === 'line'">
@@ -158,52 +94,7 @@
           </view>
         </template>
 
-        <template v-else>
-          <view v-if="nail.ornaments?.length" class="charm-settings">
-            <view class="charm-list">
-              <button v-for="(item, i) in nail.ornaments" :key="i" :class="{ picked: selectedOrnament === i }"
-                @tap="selectedOrnament = i">{{ i + 1 }} · {{ ORNAMENTS[item.kind] }}</button>
-            </view>
-            <template v-if="picked">
-              <view class="charm-setting">
-                <text>大小</text>
-                <slider :value="picked.size" :min="12" :max="54" :block-size="16" activeColor="#996940"
-                  @changing="previewSlider('size', $event)" @change="commitSlider('size', $event)" />
-                <text>{{ sliderPreview?.size ?? picked.size }}%</text>
-              </view>
-              <view class="charm-setting">
-                <text>角度</text>
-                <slider :value="picked.angle" :min="-180" :max="180" :block-size="16" activeColor="#996940"
-                  @changing="previewSlider('angle', $event)" @change="commitSlider('angle', $event)" />
-                <text>{{ sliderPreview?.angle ?? picked.angle }}°</text>
-              </view>
-              <button class="charm-delete" @tap="removeOrnament">删除所选饰品</button>
-            </template>
-          </view>
-          <template v-if="charmTrayOpen">
-            <view class="charm-groups">
-              <button v-for="(group, index) in ORNAMENT_GROUPS" :key="group.id" class="material-chip"
-                :class="{ active: charmGroup === index }" @tap="charmGroup = index">{{ group.label }}</button>
-            </view>
-            <view class="charm-tray">
-              <button v-for="kind in ORNAMENT_GROUPS[charmGroup].kinds" :key="kind" class="charm-choice"
-                :disabled="(nail.ornaments?.length || 0) >= ORNAMENT_LIMIT" @tap="addOrnament(kind)">
-                <view class="charm-sample"><OrnamentGlyph :kind="kind" /></view>
-                <text>{{ ORNAMENTS[kind] }}</text>
-              </button>
-            </view>
-            <view class="charm-presets">
-              <text>一键组合</text>
-              <button v-for="preset in ORNAMENT_PRESETS" :key="preset.id" class="material-chip"
-                :disabled="(nail.ornaments?.length || 0) + preset.items.length > ORNAMENT_LIMIT"
-                @tap="appendOrnaments(preset.items)">{{ preset.label }}</button>
-            </view>
-          </template>
-          <view v-if="nail.decor && nail.decor !== 'none'" class="legacy-decor">
-            <text>旧版装饰 · {{ DECOR_META[nail.decor] }}</text>
-            <button class="legacy-delete" @tap="removeLegacyDecor">清除旧版装饰</button>
-          </view>
-        </template>
+        <OrnamentPanel v-else />
       </scroll-view>
 
       <view class="panel-footer">
@@ -212,61 +103,20 @@
       </view>
     </view>
 
-    <view v-if="copyOpen" class="copy-backdrop" @tap="copyOpen = false">
-      <view class="copy-sheet" @tap.stop>
-        <view class="copy-handle"></view>
-        <view class="copy-head">
-          <view>
-            <text class="copy-title">复制此指到</text>
-            <text class="copy-source">{{ handLabel }} · {{ fingerLabel }}</text>
-          </view>
-          <button class="copy-close ui-icon-button" aria-label="关闭复制面板" @tap="copyOpen = false">✕</button>
-        </view>
-        <view class="copy-hands">
-          <view v-for="hand in handOptions" :key="hand.id" class="copy-hand">
-            <text class="copy-hand-label">{{ hand.label }}</text>
-            <view
-              v-for="(label, fingerIndex) in fingerLabels"
-              :key="fingerIndex"
-              class="copy-finger"
-              :class="{ disabled: props.hand === hand.id && props.index === fingerIndex }"
-              @tap="copyTo(hand.id, fingerIndex)"
-            >
-              <text>{{ label }}</text>
-              <text class="copy-finger-mark">{{ props.hand === hand.id && props.index === fingerIndex ? '当前' : '↗' }}</text>
-            </view>
-          </view>
-        </view>
-        <view class="copy-all" @tap="copyToAll">
-          <text>复制到其余九指</text>
-          <text>↗</text>
-        </view>
-      </view>
-    </view>
+    <CopyNailPanel  />
   </view>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import NailView from './NailView.vue'
-import NailMaterialPicker from './NailMaterialPicker.vue'
-import OrnamentGlyph from './OrnamentGlyph.vue'
-import { ORNAMENT_GROUPS, ORNAMENT_LIMIT, ORNAMENT_PRESETS, ORNAMENTS, newOrnament } from '../data/ornaments'
-import { useAppStore } from '../composables/useAppStore'
-import {
-  DECOR_META,
-  COLOR_FAMILY_LABEL,
-  COLOR_FAMILY_ORDER,
-  FINISH_META,
-  FINISH_ORDER,
-  SHAPE_META,
-  SHAPE_ORDER,
-} from '../data/catalog'
-import { cloneLook } from '../data/looks'
-import { findFixedNailStyle } from '../data/fixedNailStyles'
-import type { Finish, Hand, Look, NailLine, NailMaterial, NailOrnament, NailShape, StudioScope, OrnamentKind } from '../types'
-import { nailSurface } from '../utils/color'
-
+import type { Hand, OrnamentKind } from '../types'
+import { useNailEditor } from '../composables/useNailEditor'
+import NailMaterialPicker from './editor/MaterialPanel.vue'
+import NailCanvas from './editor/NailCanvas.vue'
+import OrnamentToolbar from './editor/OrnamentToolbar.vue'
+import MagnetPanel from './editor/MagnetPanel.vue'
+import ColorPanel from './editor/ColorPanel.vue'
+import OrnamentPanel from './editor/OrnamentPanel.vue'
+import CopyNailPanel from './editor/CopyNailPanel.vue'
 const props = defineProps<{
   visible: boolean
   hand: Hand
@@ -279,237 +129,7 @@ const emit = defineEmits<{
   (event: 'update:visible', value: boolean): void
 }>()
 
-const app = useAppStore()
-const s = app.state
-
-const panelTab = ref<'shape' | 'color' | 'line' | 'decor'>('color')
-const colorPanel = ref<'polish' | 'material'>('polish')
-const copyOpen = ref(false)
-const zoom = ref(1)
-const undoStack = ref<Look[]>([])
-const redoStack = ref<Look[]>([])
-
-const fingerLabels = ['拇指', '食指', '中指', '无名指', '小指']
-const handOptions: Array<{ id: Hand; label: string }> = [
-  { id: 'left', label: '左手' },
-  { id: 'right', label: '右手' },
-]
-const scopeOptions: Array<{ id: StudioScope; label: string }> = [
-  { id: 'single', label: '单甲' },
-  { id: 'five', label: '五指' },
-  { id: 'ten', label: '十指' },
-]
-const panelTabs = [
-  { id: 'shape' as const, label: '甲型', icon: '◇' },
-  { id: 'color' as const, label: '底胶', icon: '◌' },
-  { id: 'line' as const, label: '线条', icon: '／' },
-  { id: 'decor' as const, label: '装饰', icon: '✦' },
-]
-const shapes = SHAPE_ORDER.map((id) => ({ id, ...SHAPE_META[id] }))
-const finishes = FINISH_ORDER.map((id) => ({ id, ...FINISH_META[id] }))
-const lines: Array<{ id: NailLine; label: string }> = [
-  { id: 'none', label: '无' },
-  { id: 'french', label: '法式' },
-  { id: 'sweep', label: '斜掠' },
-  { id: 'cross', label: '十字' },
-  { id: 'wave', label: '水波' },
-]
-const colorFamily = ref('all')
-const visibleColors = computed(() => {
-  const colors = colorFamily.value === 'all'
-    ? s.catalogColors
-    : s.catalogColors.filter(color => color.family === colorFamily.value)
-  return colors.map(color => ({ ...color, surface: nailSurface(color.hex, color.finish).background }))
-})
-const nail = computed(() => s.currentLook.hands[props.hand][props.index])
-const fixedStyle = computed(() => findFixedNailStyle(nail.value.fixedStyle))
-const charmGroup = ref(0)
-const selectedOrnament = ref(-1)
-const charmTrayOpen = ref(false)
-const picked = computed(() => nail.value.ornaments?.[selectedOrnament.value])
-type SliderField = 'size' | 'angle'
-type SliderInput = { detail: { value: number } }
-const sliderPreview = ref<Partial<Record<SliderField, number>> | null>(null)
-const displayNail = computed(() => {
-  if (!sliderPreview.value) return nail.value
-  const ornaments = nail.value.ornaments?.map((item, index) =>
-    index === selectedOrnament.value ? { ...item, ...sliderPreview.value } : item)
-  return { ...nail.value, ornaments }
-})
-
-watch([selectedOrnament, panelTab, () => props.visible], () => { sliderPreview.value = null })
-
-watch(() => props.visible, visible => {
-  copyOpen.value = false
-  if (!visible) return
-  zoom.value = 1
-  panelTab.value = props.openDecor ? 'decor' : 'color'
-  colorPanel.value = nail.value.material ? 'material' : 'polish'
-  colorFamily.value = 'all'
-  charmGroup.value = 0
-  selectedOrnament.value = (nail.value.ornaments?.length ?? 0) - 1
-  charmTrayOpen.value = !nail.value.ornaments?.length && !props.initialOrnament
-  if (props.initialOrnament && !fixedStyle.value) addOrnament(props.initialOrnament)
-})
-
-function addOrnament(kind: OrnamentKind) {
-  appendOrnaments([newOrnament(kind, nail.value.ornaments ?? [])])
-}
-
-function appendOrnaments(added: NailOrnament[]) {
-  const items = nail.value.ornaments ?? []
-  if (items.length + added.length > ORNAMENT_LIMIT) {
-    app.showToast('每片甲最多可放 5 件饰品')
-    return
-  }
-  snapshot()
-  nail.value.ornaments = [...items, ...added.map(item => ({ ...item }))]
-  selectedOrnament.value = items.length
-}
-
-function moveOrnament(index: number, x: number, y: number) {
-  const item = nail.value.ornaments?.[index]
-  if (item) Object.assign(item, { x, y })
-}
-function previewSlider(field: SliderField, event: SliderInput) {
-  sliderPreview.value = { [field]: event.detail.value }
-}
-function commitSlider(field: SliderField, event: SliderInput) {
-  sliderPreview.value = null
-  const item = picked.value
-  const value = event.detail.value
-  if (!item || item[field] === value) return
-  snapshot()
-  item[field] = value
-}
-function removeOrnament() {
-  if (!picked.value) return
-  snapshot()
-  const remaining = nail.value.ornaments!.filter((_, i) => i !== selectedOrnament.value)
-  nail.value.ornaments = remaining.length ? remaining : undefined
-  selectedOrnament.value = Math.min(selectedOrnament.value, remaining.length - 1)
-  if (!remaining.length) charmTrayOpen.value = true
-}
-function removeLegacyDecor() {
-  snapshot()
-  nail.value.decor = 'none'
-}
-const handLabel = computed(() => (props.hand === 'left' ? '左手' : '右手'))
-const fingerLabel = computed(() => fingerLabels[props.index] ?? '')
-const finishLabel = computed(() => FINISH_META[nail.value.finish].label)
-const shapeLabel = computed(() => SHAPE_META[s.currentLook.shape].label)
-const canUndo = computed(() => undoStack.value.length > 0)
-const canRedo = computed(() => redoStack.value.length > 0)
-
-function snapshot() {
-  undoStack.value.push(cloneLook(s.currentLook))
-  if (undoStack.value.length > 24) undoStack.value.shift()
-  redoStack.value = []
-}
-
-function undo() {
-  sliderPreview.value = null
-  const previous = undoStack.value.pop()
-  if (!previous) return
-  redoStack.value.push(cloneLook(s.currentLook))
-  s.currentLook = previous
-  syncSelectedOrnament()
-}
-
-function redo() {
-  sliderPreview.value = null
-  const next = redoStack.value.pop()
-  if (!next) return
-  undoStack.value.push(cloneLook(s.currentLook))
-  s.currentLook = next
-  syncSelectedOrnament()
-}
-
-function syncSelectedOrnament() {
-  const last = (nail.value.ornaments?.length ?? 0) - 1
-  selectedOrnament.value = Math.min(Math.max(selectedOrnament.value, 0), last)
-}
-
-function close() {
-  emit('update:visible', false)
-}
-
-function switchScope(scope: StudioScope) {
-  if (scope === 'single') return
-  app.setStudioScope(scope)
-  app.showToast(scope === 'five' ? '切换到五指范围' : '切换到十指范围')
-  close()
-}
-
-function chooseColor(colorId: string) {
-  snapshot()
-  app.applyPolish(colorId, 'single')
-}
-
-function chooseMaterial(id?: NailMaterial) {
-  snapshot()
-  app.applyMaterial(id, 'single')
-}
-
-function removeFixedStyle() {
-  snapshot()
-  app.applyFixedNailStyle(undefined)
-}
-
-function chooseFinish(finish: Finish) {
-  snapshot()
-  app.applyFinish(finish, 'single')
-}
-
-function chooseShape(shape: NailShape) {
-  if (shape === s.currentLook.shape) return
-  snapshot()
-  app.setShape(shape)
-}
-
-function chooseLine(line: NailLine) {
-  snapshot()
-  app.applyLine(line, 'single')
-}
-
-
-function zoomIn() {
-  zoom.value = Math.min(1.35, Math.round((zoom.value + 0.1) * 10) / 10)
-}
-
-function zoomOut() {
-  zoom.value = Math.max(0.75, Math.round((zoom.value - 0.1) * 10) / 10)
-}
-
-function copyTo(hand: Hand, index: number) {
-  if (hand === props.hand && index === props.index) return
-  snapshot()
-  const source = s.currentLook.hands[props.hand][props.index]
-  s.currentLook.hands[hand][index] = {
-    ...source,
-    color: { ...source.color },
-    ornaments: source.ornaments?.map(item => ({ ...item })),
-  }
-  copyOpen.value = false
-  app.showToast(`已复制到${hand === 'left' ? '左手' : '右手'} · ${fingerLabels[index]}`)
-}
-
-function copyToAll() {
-  snapshot()
-  const source = s.currentLook.hands[props.hand][props.index]
-  ;(['left', 'right'] as const).forEach((hand) => {
-    s.currentLook.hands[hand].forEach((_, index) => {
-      if (hand === props.hand && index === props.index) return
-      s.currentLook.hands[hand][index] = {
-        ...source,
-        color: { ...source.color },
-        ornaments: source.ornaments?.map(item => ({ ...item })),
-      }
-    })
-  })
-  copyOpen.value = false
-  app.showToast('已复制到其余九指')
-}
+const { canRedo, canUndo, chooseLine, chooseMaterial, chooseShape, close, colorPanel, copyOpen, fingerLabel, fixedStyle, handLabel, lines, magnet, nail, openMagnet, panelTab, panelTabs, redo, removeFixedStyle, s, shapes, undo } = useNailEditor(props,emit)
 </script>
 
 <style scoped>
@@ -517,35 +137,11 @@ function copyToAll() {
 .fixed-detail-hint { display: block; margin-bottom: 8px; color: #755741; font-size: 12px; }
 .fixed-detail-remove { display: inline-flex; padding: 7px 11px; }
 .detail-color-tabs { display: flex; gap: 6px; padding: 4px 0 8px; }
-.charm-toolbar { display:flex; flex:none; align-items:center; gap:8px; padding:8px 0 5px; }
-.charm-toolbar button, .charm-delete, .legacy-delete { margin:0; padding:7px 10px; border-radius:9px; font-size:12px; line-height:1.5; }
-.charm-toolbar .charm-add { background:#513829; color:#fff5e9; }
-.charm-delete, .legacy-delete { background:#f4e5dc; color:#833f34; }
-.charm-delete { align-self: flex-end; margin-top: 4px; }
-.charm-count { margin-right:auto; color:#725745; font-size:11px; }
-.charm-toolbar button::after, .charm-delete::after, .legacy-delete::after { border:0; }
-.charm-choice[disabled] { opacity:.46; }
-.charm-groups, .charm-presets, .detail-family-row { display:flex; align-items:center; gap:5px; margin:0 0 8px; }
-.detail-family-row { display:inline-flex; white-space:nowrap; }
 .detail-families { width:100%; white-space:nowrap; }
 .material-chip { flex:none; margin:0; padding:5px 9px; color:#674a36; background:#f0e3d5; font-size:11px; line-height:1.5; border-radius:20px; }
 .material-chip.active { color:#fff8e9; background:#68432e; }
 .material-chip[disabled] { opacity:.46; }
 .material-chip::after { border:0; }
-.charm-presets { flex-wrap:wrap; color:#674a36; font-size:11px; }
-.charm-tray { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; margin-bottom:8px; }
-.charm-choice, .charm-list button { margin:0; padding:5px 2px; border-radius:9px; background:#f4e9dc; color:#513a2a; font-size:11px; line-height:1.5; }
-.charm-choice::after, .charm-list button::after { border:0; }
-.charm-sample { width:27px; height:27px; margin:0 auto 3px; }
-.charm-settings { display:flex; flex-direction:column; background:#fcf3e9; border:1px solid #edddce; border-radius:13px; padding:9px; margin-bottom:9px; }
-.charm-list, .charm-setting { display:flex; align-items:center; gap:5px; }
-.charm-list { flex-wrap:wrap; margin-bottom:4px; }
-.charm-list button { padding:4px 7px; }
-.charm-list .picked { background:#68432e; color:#fff7e9; }
-.charm-setting { font-size:12px; color:#674c38; }
-.charm-setting slider { flex:1; min-width:0; margin:4px 9px; }
-.charm-setting text:last-child { min-width:36px; text-align:right; }
-.legacy-decor { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:0 0 9px; color:#674c38; font-size:12px; }
 .nail-detail {
   position: fixed;
   inset: 0;
@@ -615,18 +211,7 @@ function copyToAll() {
   border-radius: 19px;
   background: #fcf4e9a8;
 }
-.detail-scope-tab {
-  margin: 0;
-  padding: 0 9px;
-  min-width: 44px;
-  border-radius: 16px;
-  background: transparent;
-  color: #6e513d;
-  font-size: 11px;
-  line-height: 27px;
-}
 .detail-scope-tab.active { background: #ead9c5; color: #4e3426; font-weight: 650; }
-.stage-center { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
 .detail-nail {
   position: relative;
   flex: none;
@@ -640,43 +225,6 @@ function copyToAll() {
   border-radius: 51% 46% 39% 40% / 50% 53% 26% 26%;
   box-shadow: 8px 12px 23px rgba(67, 42, 27, .25);
   pointer-events: none;
-}
-.detail-nail-fixed::before {
-  inset: 12% 23% 6%;
-  box-shadow: 7px 11px 19px rgba(67, 42, 27, .22);
-}
-.stage-bottom { flex: none; display: flex; justify-content: space-between; align-items: flex-end; gap: 8px; }
-.stage-caption { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-.stage-caption-title {
-  font-family: 'Noto Serif SC', 'Songti SC', Georgia, serif;
-  font-size: 16px;
-  font-weight: 700;
-  line-height: 1.15;
-}
-.stage-caption-meta { color: #725640; font-size: 11px; line-height: 1.25; }
-.zoom-control {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 1px 3px;
-  border: 1px solid #e5d3bf;
-  border-radius: 20px;
-  background: #fcf6ed;
-  color: #614533;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
-.zoom-control text { min-width: 32px; text-align: center; }
-.zoom-btn {
-  width: 31px;
-  margin: 0;
-  padding: 0;
-  border-radius: 50%;
-  background: transparent;
-  color: #654631;
-  font-size: 16px;
-  line-height: 33px;
 }
 
 .detail-panel {
@@ -837,34 +385,6 @@ function copyToAll() {
   color: #735740;
 }
 
-.finish-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  margin: 0 0 5px;
-  font-family: 'Noto Serif SC', 'Songti SC', Georgia, serif;
-  font-size: 13px;
-}
-
-.finish-scroll { width: 100%; white-space: nowrap; margin-bottom: 6px; }
-.finish-row {
-  display: inline-flex;
-  gap: 5px;
-}
-
-.finish-chip {
-  flex: none;
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 12px;
-  border: 1px solid rgba(36, 27, 22, 0.12);
-  display: flex;
-  align-items: center;
-  font-family: 'Noto Sans SC', 'PingFang SC', sans-serif;
-  font-size: 11px;
-  color: #6d513d;
-}
-
 .finish-chip.active {
   background: #241b16;
   border-color: #241b16;
@@ -1002,13 +522,6 @@ function copyToAll() {
   gap: 5px;
 }
 
-.copy-hand-label {
-  font-family: 'Noto Sans SC', 'PingFang SC', sans-serif;
-  font-size: 12px;
-  color: #795c48;
-  margin-bottom: 2px;
-}
-
 .copy-finger {
   height: 39px;
   padding: 0 10px;
@@ -1024,11 +537,6 @@ function copyToAll() {
 
 .copy-finger.disabled {
   opacity: 0.38;
-}
-
-.copy-finger-mark {
-  font-size: 11px;
-  color: #795c48;
 }
 
 .copy-all {
@@ -1078,4 +586,5 @@ function copyToAll() {
   .detail-panel { height: auto; border: 1px solid #ecdccd; border-radius: 22px; }
 }
 /* #endif */
+.magnet-list .material-chip { padding:0 4px; width:100% }
 </style>

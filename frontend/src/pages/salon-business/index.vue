@@ -71,6 +71,7 @@
         <view v-if="!selected" class="panel">
           <text v-if="mode === 'merchant' && application" class="section-title">{{ application.name }} · {{ pendingCount }} 条待回复</text>
           <text v-if="!items.length" class="muted">{{ mode === 'merchant' ? '收到新咨询后会显示在这里' : '从社区或附近发起咨询后，会显示在这里' }}</text>
+          <button v-if="items.length && items.length % 20 === 0 && !endOfList" @tap="moreItems">加载更多咨询</button>
           <button v-for="item in items" :key="item.id" class="list-row" @tap="selectItem(item)">
             <view><text class="row-title">{{ mode === 'merchant' ? (item.reference_title || item.notes) : item.merchant.name }}</text><text class="muted">{{ timeLabel(item.created_at) }}</text></view>
             <text class="status">{{ statuses[item.status] }} ›</text>
@@ -109,6 +110,21 @@
             <label>款式调整或报价说明<textarea v-model="offer.note" class="field textarea" maxlength="240" /></label>
             <button class="primary" :disabled="busy" @tap="sendQuote">发送报价</button>
           </view>
+          <view v-if="selected.quote && ['confirmed','waiting','servicing'].includes(selected.status)" class="panel">
+            <template v-if="selected.as_merchant">
+              <button v-if="selected.status === 'confirmed'" class="primary" :disabled="busy" @tap="transition('wait','等待到店')">等待到店</button>
+              <button v-if="selected.status === 'waiting'" class="primary" :disabled="busy" @tap="transition('start','开始服务')">开始服务</button>
+              <button v-if="selected.status === 'waiting' && selected.quote.expired" class="quiet" :disabled="busy" @tap="transition('no_show','标记未到店')">标记未到店</button>
+              <button v-if="selected.status === 'servicing'" class="primary" :disabled="busy" @tap="transition('finish','完成服务')">完成服务</button>
+            </template>
+            <template v-else-if="selected.status !== 'servicing' && !selected.quote.expired">
+              <text>改期 · 北京时间，按 15 分钟选择</text>
+              <picker mode="date" :start="today" :value="offer.date" @change="offer.date = String($event.detail.value)"><view class="field">{{ offer.date }}</view></picker>
+              <picker mode="time" :value="offer.time" @change="offer.time = String($event.detail.value)"><view class="field">{{ offer.time }}</view></picker>
+              <button class="primary" :disabled="busy" @tap="transition('reschedule','改期')">确认改期</button>
+            </template>
+            <button v-if="selected.status !== 'servicing'" class="quiet" :disabled="busy" @tap="transition('cancel','取消预约')">取消预约</button>
+          </view>
           <view v-if="isOpen" class="panel">
             <label>关闭原因（选填）<input v-model="closeReason" class="field" maxlength="200" /></label>
             <button class="quiet" :disabled="busy" @tap="closeRequest">{{ selected.as_merchant ? '暂无法接单，关闭咨询' : '撤回咨询' }}</button>
@@ -143,7 +159,7 @@ const pendingCount = computed(() => items.value.filter(item => item.status === '
 const applicationLabel = computed(() => application.value ? { pending: '审核中', approved: '已入驻', rejected: '待修改', disabled: '已停用' }[application.value.status] : '')
 const heading = computed(() => mode.value === 'request' ? '带款咨询' : mode.value === 'customer' ? '我的咨询' :
   application.value?.status === 'approved' ? '商家工作台' : '美甲师／门店入驻')
-const statuses = { pending: '待回复', quoted: '已报价', confirmed: '已确认', closed: '已关闭' }
+const statuses = { pending: '待回复', quoted: '已报价', confirmed: '已确认', closed: '已关闭', waiting:'等待到店', servicing:'服务中', completed:'已完成', customer_cancelled:'顾客已取消', merchant_cancelled:'商家已取消', no_show:'未到店' }
 const profile = reactive({ name: '', kind: 'independent' as SalonMerchant['kind'], area: '', specialties: '', price_note: '', portfolio_url: '', poi_id: '' })
 const request = reactive({ preferred: '', budget: '', removal: false, notes: '' })
 const offer = reactive({ min: '', max: '', date: '', time: '', duration: '60', note: '' })
@@ -179,7 +195,16 @@ async function run(action: () => Promise<void>) {
   }
 }
 
+const endOfList=ref(false)
+function moreItems() {
+  return run(async()=>{
+    const rows=await salonApi.consultations(mode.value==='merchant'?'merchant':'customer',items.value.length)
+    endOfList.value=rows.length<20
+    items.value.push(...rows)
+  })
+}
 async function load() {
+  endOfList.value=false
   await run(async () => {
     try {
       if (mode.value === 'request') {
@@ -295,6 +320,22 @@ function confirm() {
     success: ({ confirm: accepted }) => {
       if (accepted) void run(async () => update(await salonApi.action(item.id, 'confirm', { quote_id: quoteId })))
     },
+  })
+}
+
+function transition(action:string, title:string) {
+  const item = selected.value
+  if (!item?.quote || busy.value) return
+  const data:Record<string, unknown> = {action, quote_id:item.quote.id}
+  if (action === 'reschedule') data.start_at = offer.date+'T'+offer.time+':00'
+  uni.showModal({ title, content:action==='reschedule' ? '改至 '+offer.date+' '+offer.time+'，确认后释放原时段。' : '确认'+title+'？',
+    success: result => {
+      if (result.confirm) void run(async () => {
+        const updated=await salonApi.action(item.id,'transition',data)
+        update(updated)
+        if (selectedId.value===updated.id) selectItem(updated)
+      })
+    }
   })
 }
 

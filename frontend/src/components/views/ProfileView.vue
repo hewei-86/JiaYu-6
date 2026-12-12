@@ -90,6 +90,7 @@
           <view v-for="look in visibleLooks" :key="look.id" class="saved-look">
             <view class="saved-cover" @tap="lookStatus(look) === 'published' ? viewPublished(look) : app.continueEditing(look.id)">
               <image v-if="look.coverUrl" class="saved-cover-image" :src="look.coverUrl" mode="aspectFill" />
+              <text v-else-if="look.summaryOnly">{{ look.name }}</text>
               <LookArtwork v-else :look="look" variant="card" :show-labels="false" />
               <view class="status-badge" :class="lookStatus(look) === 'published' ? 'badge-published' : 'badge-draft'">
                 {{ lookStatus(look) === 'published' ? '已发布' : '设计稿' }}
@@ -100,6 +101,7 @@
             </view>
             <view class="saved-meta">
               <text class="saved-name">{{ look.name }}</text>
+              <text class="saved-sub" @tap.stop="app.retryLook(look.id)">{{ app.lookSaveLabel(look.id) }}</text>
               <text class="saved-sub">{{ SHAPE_META[look.shape].label }}甲{{ look.source === 'ai-tryon' ? ' · AI 上手图' : '' }}</text>
               <text v-if="s.pendingLookIds.includes(look.id)" class="sync-label">待同步</text>
             </view>
@@ -117,6 +119,8 @@
               <button v-else class="saved-action ghost" @tap.stop="viewPublished(look)">查看</button>
             </view>
           </view>
+
+      <button v-if="s.pages.looks" style="font-size:12px;color:#80593f" @tap="app.loadSavedLooks(true)">加载更多</button>
           <view v-if="filter !== 'published'" class="saved-look create-look" @tap="app.setTab('studio')">
             <view class="create-look-inner">
               <view class="create-plus">＋</view>

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from app.clock import db_now
 
 from datetime import datetime, timedelta
 
@@ -240,7 +241,7 @@ def seed_database(db: Session) -> None:
             db.add(UserIdentity(user_id=user.id, provider="seed", openid=f"seed-{user.id}"))
         db.flush()
 
-        now = datetime.utcnow()
+        now = db_now()
         for i, (author, name, subtitle, shape, primary, accent, third, caption, tags, likes, featured) in enumerate(POSTS):
             owner = users.get(author) or users["林晚"]
             look = Look(

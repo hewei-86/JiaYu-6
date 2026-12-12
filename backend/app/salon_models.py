@@ -60,3 +60,7 @@ class SalonReservedTime(Base):
     merchant_id: Mapped[int] = mapped_column(ForeignKey("salon_merchants.id"), primary_key=True)
     start_at: Mapped[datetime] = mapped_column(DateTime, primary_key=True)
     consultation_id: Mapped[int] = mapped_column(ForeignKey("salon_consultations.id"), index=True)
+
+from sqlalchemy import Index
+Index('ix_page_salon_quotes', SalonQuote.consultation_id, SalonQuote.id)
+Index('ix_page_salon_consultations', Consultation.merchant_id, Consultation.status, Consultation.id)

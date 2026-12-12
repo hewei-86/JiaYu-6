@@ -6,10 +6,10 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import inspect, text, update
+from sqlalchemy import update
 
 from .config import settings
-from .db import Base, SessionLocal, engine
+from .db import SessionLocal, engine
 from .models import Color
 from .seed import NEW_COLOR_CODES, seed_database
 from .routers import admin, ai_tryon, assistant, membership, nearby, phone_auth, post_drafts, salon_business, social, user
@@ -23,22 +23,14 @@ def _media_dir() -> Path:
     return path
 
 
-def _ensure_columns() -> None:
-    """create_all 不会给已存在的表补列，这里做一次轻量检查。"""
-    inspector = inspect(engine)
-    tables = set(inspector.get_table_names())
-    if "posts" in tables:
-        columns = {column["name"] for column in inspector.get_columns("posts")}
-        if "images" not in columns:
-            with engine.begin() as connection:
-                connection.execute(text("ALTER TABLE posts ADD COLUMN images JSON"))
-    if "gel_colors" in tables:
-        with engine.begin() as connection:
-            if "is_new" not in {column["name"] for column in inspector.get_columns("gel_colors")}:
-                connection.execute(text("ALTER TABLE gel_colors ADD COLUMN is_new BOOLEAN"))
-            connection.execute(
-                update(Color).where(Color.is_new.is_(None)).values(is_new=Color.code.in_(NEW_COLOR_CODES))
-            )
+def migrate():
+    from alembic import command
+    from alembic.config import Config
+    config = Config(str(Path(__file__).resolve().parents[1] / 'alembic.ini'))
+    with engine.begin() as conn:
+        config.attributes['connection'] = conn
+        command.upgrade(config, 'head')
+        conn.execute(update(Color).where(Color.is_new.is_(None)).values(is_new=Color.code.in_(NEW_COLOR_CODES)))
 
 
 @asynccontextmanager
@@ -47,13 +39,15 @@ async def lifespan(app: FastAPI):
         len(settings.secret_key) < 32 or settings.secret_key.startswith(("replace-", "change-"))
     ):
         raise RuntimeError("生产环境必须配置独立的 SECRET_KEY")
-    Base.metadata.create_all(bind=engine)
-    _ensure_columns()
+    from .redaction import install
+    install()
+    migrate()
     with SessionLocal() as db:
         seed_database(db)
     from .ai_tryon_service import tryon_recovery_worker
 
-    with tryon_recovery_worker():
+    from .community_index import index_worker
+    with tryon_recovery_worker(), index_worker():
         yield
 
 
@@ -70,7 +64,10 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID"],
 )
+from .observability import RequestTrace
+app.add_middleware(RequestTrace)
 
 app.include_router(user.router)
 app.include_router(phone_auth.router)

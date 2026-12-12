@@ -8,6 +8,11 @@
     <view v-else class="nail-body">
       <view class="layer nail-base" :style="surfaceStyle"></view>
       <view class="layer nail-material"></view>
+      <view v-if="design.finish === 'cat'" class="layer magnetic">
+        <view class="beam" :style="beamStyle(magnet)"></view>
+        <image class="powder" mode="scaleToFill" src="/static/materials/dust.png" :style="{ opacity: magnet.density / 110 }"/>
+        <image v-if="magnet.kind === 3 || magnet.density > 70" class="powder" mode="scaleToFill" src="/static/materials/stars.png" :style="{ opacity: magnet.density / 100 }"/>
+      </view>
       <image v-if="texture" class="layer nail-texture" :src="MATERIALS[texture].source" mode="scaleToFill" />
       <view class="layer nail-curve"></view>
       <view class="layer nail-grain"></view>
@@ -31,7 +36,7 @@
       <view v-else-if="design.decor === 'star'" class="decor-star"></view>
       <view v-else-if="design.decor === 'line'" class="decor-line"></view>
       <PlacedOrnaments v-if="design.ornaments?.length" :items="design.ornaments" :editable="editable" :selected="selectedOrnament"
-        @select="emit('select-ornament', $event)" @move="moveOrnament" @drag-start="emit('drag-start')" />
+        @select="emit('select-ornament', $event)" @move="moveOrnament" @pinch="pinchOrnament" @drag-start="emit('drag-start')" />
     </view>
   </view>
 </template>
@@ -41,14 +46,17 @@ import { computed } from 'vue'
 import type { NailDesign, NailShape } from '../types'
 import { MATERIALS, readNailMaterial } from '../data/nailMaterials'
 import { findFixedNailStyle } from '../data/fixedNailStyles'
+import { readMagnet, preset, beamStyle } from '../utils/magnet'
 import { alpha, lighten, nailSurface } from '../utils/color'
 import PlacedOrnaments from './PlacedOrnaments.vue'
 
 const emit = defineEmits<{
   (e: 'select-ornament', i: number): void
   (e: 'move-ornament', i: number, x: number, y: number): void
+  (e: 'pinch', i:number, size:number, angle:number):void
   (e: 'drag-start'): void
 }>()
+function pinchOrnament(i:number,size:number,angle:number) { emit('pinch', i,size,angle) }
 function moveOrnament(i: number, x: number, y: number) { emit('move-ornament', i, x, y) }
 
 const props = withDefaults(
@@ -58,6 +66,7 @@ const props = withDefaults(
     variant?: 'fill' | 'design' | 'mini' | 'medium'
     active?: boolean
     fill?: boolean
+    tilt?: number
     editable?: boolean
     selectedOrnament?: number
   }>(),
@@ -66,10 +75,12 @@ const props = withDefaults(
 const surfaceStyle = computed(() => nailSurface(props.design.color.hex, props.design.finish))
 const fixedStyle = computed(() => findFixedNailStyle(props.design.fixedStyle))
 const texture = computed(() => readNailMaterial(props.design.material))
+const magnet = computed(() => readMagnet(props.design.magnet) ?? preset())
 const materialTone = computed(() => {
   if (props.design.finish !== 'cat') return undefined
   const hex = props.design.color.hex
   return {
+    '--shift': (props.tilt || 0) * 5 + '%',
     '--cat-halo': alpha(lighten(hex, .42), .48),
     '--cat-core': alpha(lighten(hex, .78), .95),
   }
@@ -217,17 +228,22 @@ const lineStyle = computed(() => props.design.line ?? 'none')
 .finish-matte .nail-material {
   background: radial-gradient(ellipse 88% 64% at 40% 8%, rgba(255,249,235,.20), transparent 91%);
 }
+
+.nail-curve::after {
+  content:''; position:absolute; inset:0;
+  background: radial-gradient(ellipse 64% 84% at 44% 38%, #ffffff12, transparent 59%, #290b181c 88%, #fff9ee50);
+  border-radius:inherit;
+}
+.shape-square .nail-curve::after { opacity:.55 }
+.shape-coffin .nail-curve::after { opacity:.76 }
 .finish-cat .nail-material {
-  background:
-    linear-gradient(var(--light-angle), rgba(47,23,36,.27), transparent 32%, transparent 69%, rgba(40,22,31,.27)),
-    linear-gradient(var(--light-angle), transparent 40%, var(--cat-halo, #f5c69776) 47%,
-      var(--cat-core, #fff2d5ed) 49.7%, var(--cat-core, #fff2d5ed) 50.5%, var(--cat-halo, #f5c69776) 54%, transparent 61%);
+  background: radial-gradient(ellipse at 42% 28%, #ffffff21, transparent 48%, #21091f61);
 }
-.finish-cat .nail-gloss { opacity: .58; }
-.finish-cat .nail-material::after {
-  content: ''; position: absolute; inset: 0;
-  background: radial-gradient(ellipse at center, transparent 36%, rgba(36,18,31,.2) 76%, rgba(30,15,29,.43));
-}
+.magnetic { overflow:hidden }
+.beam { position:absolute; width:250%; transform-origin:center; }
+.powder { position:absolute; left:-6%; top:0; width:112%; height:100%;
+  transform:translateX(var(--shift,0%)); transition:transform .22s ease-out }
+.finish-cat .nail-gloss { opacity:.84; transform:translateX(var(--shift,0%)); transition:transform .22s ease-out }
 .finish-chrome .nail-material {
   background: radial-gradient(ellipse 74% 20% at 49% 3%, rgba(255,237,213,.41), transparent 94%),
     linear-gradient(var(--light-angle), rgba(44,31,35,.42), rgba(255,246,238,.74) 20%,

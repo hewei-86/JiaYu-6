@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated
 from urllib.parse import urlsplit
 
+from app.observability import count as record_call, trace_headers
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, SecretStr, StringConstraints, field_validator
@@ -108,13 +109,16 @@ def _reserve_code(db: Session, phone: str, values: dict, now: datetime) -> bool:
 
 def _send_to_spug(url: str, phone: str, code: str) -> None:
     try:
-        response = httpx.post(url, json={"to": phone, "code": code}, timeout=8.0)
+        response = httpx.post(url, headers=trace_headers(), json={"to": phone, "code": code}, timeout=8.0)
         response.raise_for_status()
         result = response.json()
         if isinstance(result, dict) and str(result.get("code")) == "200":
+            record_call("sms_ok")
             return
-    except (httpx.HTTPError, ValueError):
-        pass
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        import logging
+        logging.getLogger(__name__).warning("SMS provider failed %s", type(exc).__name__)
+    record_call("sms_failed")
     raise HTTPException(status_code=502, detail="短信服务暂时不可用，请稍后重试")
 
 

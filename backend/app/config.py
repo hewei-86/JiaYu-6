@@ -1,10 +1,13 @@
 from functools import lru_cache
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    advisor_cost_fen: float | None = Field(None, ge=0, allow_inf_nan=False)
+    tryon_cost_fen: float | None = Field(None, ge=0, allow_inf_nan=False)
+    embedding_cost_fen: float | None = Field(None, ge=0, allow_inf_nan=False)
     app_name: str = "Nailtale API"
     environment: str = "development"
     api_prefix: str = "/api/v1"

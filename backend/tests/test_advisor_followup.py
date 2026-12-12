@@ -118,6 +118,17 @@ class AdvisorFollowupTests(TestCase):
             result = advisor.create_reply(db, thread, AssistantMessageRequest(content="通勤做什么美甲？"))
         self.assertEqual(set(result["assistant_message"]["sources"]), {2, 5})
 
+    def test_vector_timeout_keeps_keyword_cards(self):
+        import httpx
+        from app import community_index
+        db, thread = self.database()
+        with patch.object(advisor, "_qwen_reply", return_value=""), \
+                patch.object(community_index, "enabled", return_value=True), \
+                patch.object(httpx.Client, "get", side_effect=httpx.ReadTimeout("timeout")) as request:
+            result = advisor.create_reply(db, thread, AssistantMessageRequest(content="通勤做什么美甲？"))
+        request.assert_called_once()
+        self.assertEqual(set(result["assistant_message"]["sources"]), {2, 5})
+
     def test_exact_title_lookup_does_not_lose_to_similarity(self):
         self.rows[0][0].title = "酒红爆闪猫眼"
         self.rows[-1][0].title = "酒红爆闪猫眼 · 12.09"

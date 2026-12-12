@@ -80,7 +80,9 @@ class SalonBookingTests(TestCase):
     def test_only_current_quote_can_be_confirmed_and_overlaps_are_blocked(self):
         from app.routers import salon_business as salon
 
-        with Session(create_engine("sqlite://")) as db:
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        with Session(engine) as db:
             Base.metadata.create_all(db.bind)
             owner, first, second = [
                 models.User(nickname=name, handle=f"@{name}") for name in ("owner", "first", "second")
@@ -125,7 +127,9 @@ class SalonBookingTests(TestCase):
         from app.routers import salon_business as salon
         from app.salon_models import Merchant
 
-        with Session(create_engine("sqlite://")) as db:
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        with Session(engine) as db:
             Base.metadata.create_all(db.bind)
             merchant_user = models.User(nickname="商家", handle="@salon")
             customer = models.User(nickname="顾客", handle="@customer")

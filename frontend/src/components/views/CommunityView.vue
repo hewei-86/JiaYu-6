@@ -82,11 +82,12 @@
         </view>
         <view class="featured-art" @tap="app.openPost(featuredPost.id)">
           <image
-            v-if="coverOf(featuredPost)"
+            v-if="coverOf(featuredPost) && !broken[featuredPost.id]" @error="imageFailed(featuredPost.id)"
             class="featured-cover"
             :src="coverOf(featuredPost)"
             mode="aspectFill"
           />
+          <button v-else-if="broken[featuredPost.id]" @tap.stop="broken[featuredPost.id]=false">{{ feedback.image }}</button>
           <LookArtwork v-else :look="featuredPost.look" variant="poster" />
           <view v-if="(featuredPost.images?.length || 0) > 1" class="featured-count">
             {{ featuredPost.images?.length }} 张
@@ -115,12 +116,13 @@
           >
             <view class="post-cover" :style="{ height: `${entry.height}px` }">
               <image
-                v-if="coverOf(entry.post)"
-                class="post-cover-img"
+                v-if="coverOf(entry.post) && !broken[entry.post.id]" @error="imageFailed(entry.post.id)"
+                class="post-cover-img" lazy-load
                 :src="coverOf(entry.post)"
                 mode="aspectFill"
               />
-              <LookArtwork v-else :look="entry.post.look" variant="card" />
+              <button v-else-if="broken[entry.post.id]" @tap.stop="broken[entry.post.id]=false">{{ feedback.image }}</button>
+          <LookArtwork v-else :look="entry.post.look" variant="card" />
               <view v-if="entry.post.external" class="cover-source">
                 <text>小红书</text>
               </view>
@@ -162,6 +164,8 @@
         <text>慢慢看，慢慢喜欢</text>
       </view>
     </view>
+      <button v-if="s.pages.posts" style="font-size:12px;color:#80593f" @tap="app.morePosts()">加载更多</button>
+
   </scroll-view>
 </template>
 
@@ -171,6 +175,11 @@ import LookArtwork from '../LookArtwork.vue'
 import { useAppStore } from '../../composables/useAppStore'
 import type { CommunityPost } from '../../types'
 
+import { reactive as issueMap } from 'vue'
+import { reportIssue } from '../../services/api'
+import { feedback } from '../../utils/storageDomains'
+const broken=issueMap<Record<string,boolean>>({})
+function imageFailed(id:string) { broken[id]=true; reportIssue('image') }
 const app = useAppStore()
 const s = app.state
 

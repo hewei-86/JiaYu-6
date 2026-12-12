@@ -3,14 +3,17 @@ import type { FixedNailStyleId } from './data/fixedNailStyles'
 export type TabKey = 'nearby' | 'community' | 'ai' | 'studio' | 'profile'
 export type Hand = 'left' | 'right'
 export type NailShape = 'almond' | 'squoval' | 'square' | 'coffin'
-export type Finish = 'gloss' | 'cat' | 'matte' | 'french' | 'chrome' | 'pearl' | 'glitter'
-export type NailMaterial = 'shell-flakes' | 'champagne-flakes' | 'ice-silver' | 'pearl-satin'
+export type Finish = "gloss" | "cat" | "matte" | "french" | "chrome" | "pearl" | "glitter"
+export type NailMaterial = "shell-flakes" | "champagne-flakes" | "ice-silver" | "pearl-satin"
+
 export type DecorId = 'none' | 'pearl' | 'gold' | 'star' | 'line'
 export type NailLine = 'none' | 'french' | 'sweep' | 'cross' | 'wave'
-export type OrnamentKind = 'drop' | 'gem' | 'silver' | 'chain' | 'moon' | 'bow' | 'shell' | 'flower' | 'bead'
-  | 'crystal' | 'heart' | 'stud' | 'gold-foil' | 'star' | 'butterfly' | 'silver-ribbon'
+export type OrnamentKind = keyof typeof import('./data/ornaments').ORNAMENTS
 
 export interface NailOrnament {
+  group?: number
+  flip?: boolean
+  tone?: 'gold' | 'silver' | 'rose'
   kind: OrnamentKind
   x: number
   y: number
@@ -34,6 +37,7 @@ export interface NailDesign {
   color: Polish
   finish: Finish
   material?: NailMaterial
+  magnet?: import("./utils/magnet").Magnet
   fixedStyle?: FixedNailStyleId
   decor: DecorId
   line?: NailLine
@@ -52,6 +56,8 @@ export interface StudioNailPlacement {
 export type StudioLayout = Record<Hand, Partial<Record<number, StudioNailPlacement>>>
 
 export interface Look {
+  summaryOnly?: boolean
+  version?: number
   id: string
   name: string
   subtitle: string

@@ -8,11 +8,14 @@ import logging
 import mimetypes
 from contextlib import contextmanager
 from datetime import timedelta
-from threading import Event, Thread
+from threading import Event, Thread, BoundedSemaphore
+from time import time, monotonic
+from .budget import budget, remaining
 from pathlib import Path
 from typing import Any, TypedDict
 from uuid import uuid4
 
+from app.observability import count as record_call, trace_headers
 import httpx
 from langgraph.graph import END, START, StateGraph
 from PIL import Image, ImageChops, ImageOps, ImageStat, UnidentifiedImageError
@@ -173,6 +176,7 @@ def _error_for(body: dict[str, Any], status_code: int) -> JimengError:
 
 def _request_headers() -> dict[str, str]:
     return {
+        **trace_headers(),
         "Authorization": f"Bearer {settings.jimeng_api_key}",
         "Content-Type": "application/json",
     }
@@ -184,20 +188,38 @@ def _download_result(
     job_id: str,
     hand: Image.Image,
 ) -> str | None:
-    response = client.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=120, follow_redirects=True)
-    response.raise_for_status()
-    if not _matches_hand_framing(hand, _read_fitting_photo(BytesIO(response.content))):
-        return None
-
     folder = _media_root() / "ai-tryon" / "results"
     folder.mkdir(parents=True, exist_ok=True)
-    content_type = response.headers.get("content-type", "image/jpeg")
-    ext = mimetypes.guess_extension(content_type.split(";")[0]) or ".jpg"
-    if ext == ".jpe":
-        ext = ".jpg"
-    path = folder / f"{job_id}-{uuid4().hex}{ext}"
-    path.write_bytes(response.content)
-    return _relative_url(path)
+    temp = folder / f"{job_id}-{uuid4().hex}.part"
+    try:
+        with client.stream("GET",url,headers={"Accept-Encoding":"identity"},timeout=remaining(90),
+                           follow_redirects=True) as response:
+            response.raise_for_status()
+            size = response.headers.get("content-length","")
+            if size.isdigit() and int(size)>MAX_IMAGE_BYTES:
+                raise JimengError("试戴结果文件过大","output_too_large")
+            with temp.open("xb") as dest:
+                total=0
+                for chunk in response.iter_bytes(65536):
+                    remaining(90)
+                    total+=len(chunk)
+                    if total>MAX_IMAGE_BYTES:
+                        raise JimengError("试戴结果文件过大","output_too_large")
+                    dest.write(chunk)
+        remaining(90)
+        with Image.open(temp) as image:
+            ext={"JPEG":".jpg","PNG":".png","WEBP":".webp"}.get(image.format)
+        if not ext:
+            raise JimengError("试戴结果格式错误","invalid_output")
+        with _read_fitting_photo(temp) as generated:
+            if not _matches_hand_framing(hand, generated):
+                return None
+        remaining(90)
+        path=temp.with_suffix(ext)
+        temp.replace(path)
+        return _relative_url(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 class FittingState(TypedDict, total=False):
@@ -212,9 +234,10 @@ def _generate_fitting(client, payload, user_prompt, design_instructions, job_id,
         prompt = _prompt_for(user_prompt, retry=state["attempts"] > 0, design_instructions=design_instructions)
         attempts = state["attempts"] + 1
         record_attempt(attempts)
+        record_call("tryon")
         response = client.post(
             f"{settings.jimeng_base_url.rstrip('/')}/images/generations",
-            headers=_request_headers(), json={**payload, "prompt": prompt},
+            timeout=remaining(180), headers=_request_headers(), json={**payload, "prompt": prompt},
         )
         body = response.json() if response.content else {}
         if response.status_code >= 400 or body.get("error"):
@@ -338,17 +361,24 @@ def recover_ai_tryon_jobs(stop=None):
 def tryon_recovery_worker():
     stop = Event()
 
+    def expire():
+        _expire_ai_tryon_jobs()
+        folder=_media_root() / "ai-tryon" / "results"
+        for temp in folder.glob("*.part"):
+            if not temp.is_symlink() and temp.is_file() and temp.stat().st_mtime < time()-3600:
+                temp.unlink(missing_ok=True)
+
     def poll(scan):
         while not stop.is_set():
             try:
                 scan()
             except Exception:
                 logging.getLogger(__name__).exception("Try-on recovery scan failed")
-            stop.wait(30)
+            stop.wait(30 if scan is expire else 4)
 
     # Provider I/O on a recovered job must not delay expiry of other jobs.
     threads = [
-        Thread(target=poll, args=(_expire_ai_tryon_jobs,), name="tryon-expiry", daemon=True),
+        Thread(target=poll, args=(expire,), name="tryon-expiry", daemon=True),
         Thread(target=poll, args=(lambda: _resume_submitted(stop),), name="tryon-recovery", daemon=True),
     ]
     for thread in threads:
@@ -361,7 +391,21 @@ def tryon_recovery_worker():
             thread.join(timeout=1)
 
 
+# The production image runs one uvicorn process. Contenders remain in SQL.
+slots = BoundedSemaphore(2)
+
+
 def run_ai_tryon_job(job_id: int) -> None:
+    if not slots.acquire(blocking=False):
+        return
+    try:
+        with budget(300):
+            _process_job(job_id)
+    finally:
+        slots.release()
+
+
+def _process_job(job_id: int) -> None:
     db: Session = SessionLocal()
     claimed = False
     try:
@@ -410,6 +454,7 @@ def run_ai_tryon_job(job_id: int) -> None:
 
         with _provider_heartbeat(job_id), httpx.Client(timeout=180) as client:
             result = _generate_fitting(client, payload, user_prompt, design_instructions, job.id, hand, record_attempt)
+        remaining(300)
         changed = db.execute(update(TryonJob).where(
             TryonJob.id == job_id, TryonJob.status == "processing",
         ).values(provider_job_id=result["provider_id"], result_asset_url=result["result_url"],
