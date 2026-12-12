@@ -128,6 +128,14 @@ class Post(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class CommunityIndexPoint(Base):
+    __tablename__ = "community_index_points"
+
+    post_id: Mapped[int] = mapped_column(ForeignKey("posts.id", ondelete="CASCADE"), primary_key=True)
+    collection: Mapped[str] = mapped_column(String(64), primary_key=True)
+    point_id: Mapped[str] = mapped_column(String(36))
+
+
 class PostDraft(Base):
     """发布草稿：发布弹层里暂存的图片与文案，用户还没公开。"""
 
@@ -144,6 +152,14 @@ class PostDraft(Base):
     source: Mapped[str] = mapped_column(String(20), default="manual")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class DraftClientKey(Base):
+    __tablename__ = "draft_client_keys"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    client_key: Mapped[str] = mapped_column(String(96), primary_key=True)
+    draft_id: Mapped[int | None] = mapped_column(ForeignKey("post_drafts.id", ondelete="SET NULL"), index=True)
 
 
 class Comment(Base):
@@ -277,6 +293,23 @@ class TryonRequestKey(Base):
     job_id: Mapped[int] = mapped_column(ForeignKey("tryon_jobs.id"), unique=True)
 
 
+class TryonHeartbeat(Base):
+    __tablename__ = "tryon_heartbeats"
+
+    job_id: Mapped[int] = mapped_column(ForeignKey("tryon_jobs.id", ondelete="CASCADE"), primary_key=True)
+    renewed_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class TryonPublication(Base):
+    __tablename__ = "tryon_publications"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("tryon_jobs.id"), primary_key=True)
+    request_key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    post_id: Mapped[int] = mapped_column(ForeignKey("posts.id"), unique=True)
+    draft_id: Mapped[int | None] = mapped_column(Integer, index=True)
+
+
 class TryonDiagnostics(Base):
     __tablename__ = "tryon_diagnostics"
 
@@ -307,6 +340,14 @@ class MembershipOrder(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     paid_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class MembershipSandboxTrade(Base):
+    __tablename__ = "membership_sandbox_trades"
+
+    order_id: Mapped[str] = mapped_column(ForeignKey("membership_orders.id", ondelete="CASCADE"), primary_key=True)
+    trade_no: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class TryonMembershipCharge(Base):

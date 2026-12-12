@@ -1,3 +1,11 @@
+export function isRemoteDraftImage(url: string): boolean {
+  return url.startsWith('/media/') || (/^https?:\/\//i.test(url) && !/^https?:\/\/tmp\//i.test(url))
+}
+
+export async function durableDraftImage(url: string): Promise<string> {
+  return isRemoteDraftImage(url) || url.startsWith('data:image/') ? url : imageToDataUrl(url)
+}
+
 function readAsDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()

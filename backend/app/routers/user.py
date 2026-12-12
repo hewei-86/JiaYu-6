@@ -6,7 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile, status
-from sqlalchemy import func
+from sqlalchemy import and_, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -398,20 +398,36 @@ def delete_look(look_id: int, current: User = Depends(get_current_user), db: Ses
     return {"ok": True, "look_id": look_id}
 
 
+def _public_post_rows(db: Session, viewer: User | None):
+    viewer_id = viewer.id if viewer else None
+    comments = select(func.count(Comment.id)).where(
+        Comment.post_id == Post.id, Comment.status == "published"
+    ).correlate(Post).scalar_subquery()
+    return (db.query(Post, User, Look, Like.id.label("like_id"), Favorite.id.label("favorite_id"),
+                     comments.label("comments"))
+            .select_from(Post)
+            .join(User, User.id == Post.user_id)
+            .join(Look, Look.id == Post.look_id)
+            .outerjoin(Like, and_(Like.post_id == Post.id, Like.user_id == viewer_id))
+            .outerjoin(Favorite, and_(Favorite.post_id == Post.id, Favorite.user_id == viewer_id))
+            .filter(Post.status == "published", Post.visibility == "public"))
+
+
+def _public_post_row(row):
+    return post_public(row.Post, row.User, row.Look, liked=row.like_id is not None,
+                       favorited=row.favorite_id is not None, comments=row.comments)
+
+
 @router.get("/posts")
 def list_posts(
     limit: int = Query(default=20, ge=1, le=50),
     viewer: User | None = Depends(get_optional_user),
     db: Session = Depends(get_db),
 ):
-    posts = (
-        db.query(Post)
-        .filter(Post.status == "published", Post.visibility == "public")
-        .order_by(Post.featured.desc(), Post.created_at.desc())
-        .limit(limit)
-        .all()
-    )
-    return {"posts": [_post_payload(db, post, viewer) for post in posts]}
+    rows = (_public_post_rows(db, viewer)
+            .order_by(Post.featured.desc(), Post.created_at.desc(), Post.id.desc()).limit(limit).all())
+    return {"posts": [_public_post_row(row) for row in rows]}
+
 
 
 @router.get("/posts/{post_id}")
@@ -476,40 +492,60 @@ def create_post(
     return _post_payload(db, post, current)
 
 
-@router.post("/posts/{post_id}/like")
-def toggle_like(post_id: int, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    post = db.get(Post, post_id)
-    if not post or post.status != "published":
+@router.get("/users/me/favorites")
+def list_favorites(
+    current: User = Depends(get_current_user), db: Session = Depends(get_db),
+    limit: int = Query(30, ge=1, le=100), before: int | None = Query(None, ge=1),
+):
+    query = _public_post_rows(db, current).filter(Favorite.id.is_not(None))
+    if before is not None:
+        query = query.filter(Favorite.id < before)
+    rows = query.order_by(Favorite.id.desc()).limit(limit + 1).all()
+    return {
+        "posts": [_public_post_row(row) for row in rows[:limit]],
+        "next_cursor": rows[limit - 1].favorite_id if len(rows) > limit else None,
+    }
+
+
+def _change_reaction(
+    db: Session, current: User, post_id: int, model: type[Like] | type[Favorite],
+    count_field: str, active: bool | None,
+) -> tuple[bool, int]:
+    posts = db.query(Post).filter(Post.id == post_id, Post.status == "published", Post.visibility == "public")
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE. Acquire its writer lock before reading either row.
+        posts.update({Post.updated_at: Post.updated_at}, synchronize_session=False)
+    post = posts.with_for_update().populate_existing().one_or_none()
+    if post is None:
         raise HTTPException(status_code=404, detail="作品不存在")
-    existing = db.query(Like).filter(Like.user_id == current.id, Like.post_id == post.id).first()
-    if existing:
+    existing = db.query(model).filter_by(user_id=current.id, post_id=post.id).with_for_update().one_or_none()
+    enabled = existing is None if active is None else active
+    count = getattr(post, count_field)
+    if enabled and existing is None:
+        db.add(model(user_id=current.id, post_id=post.id))
+        count += 1
+    elif not enabled and existing is not None:
         db.delete(existing)
-        post.like_count = max(0, post.like_count - 1)
-        liked = False
-    else:
-        db.add(Like(user_id=current.id, post_id=post.id))
-        post.like_count += 1
-        liked = True
+        count = max(0, count - 1)
+    setattr(post, count_field, count)
     db.commit()
-    return {"liked": liked, "like_count": post.like_count}
+    return enabled, count
+
+
+@router.post("/posts/{post_id}/like")
+def toggle_like(
+    post_id: int, current: User = Depends(get_current_user), db: Session = Depends(get_db), active: bool | None = None,
+):
+    liked, count = _change_reaction(db, current, post_id, Like, "like_count", active)
+    return {"liked": liked, "like_count": count}
 
 
 @router.post("/posts/{post_id}/favorite")
-def toggle_favorite(post_id: int, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    post = db.get(Post, post_id)
-    if not post or post.status != "published":
-        raise HTTPException(status_code=404, detail="作品不存在")
-    existing = db.query(Favorite).filter(Favorite.user_id == current.id, Favorite.post_id == post.id).first()
-    if existing:
-        db.delete(existing)
-        post.favorite_count = max(0, post.favorite_count - 1)
-        favorited = False
-    else:
-        db.add(Favorite(user_id=current.id, post_id=post.id))
-        post.favorite_count += 1
-        favorited = True
-    db.commit()
-    return {"favorited": favorited, "favorite_count": post.favorite_count}
+def toggle_favorite(
+    post_id: int, current: User = Depends(get_current_user), db: Session = Depends(get_db), active: bool | None = None,
+):
+    favorited, count = _change_reaction(db, current, post_id, Favorite, "favorite_count", active)
+    return {"favorited": favorited, "favorite_count": count}
 
 
 @router.post("/posts/{post_id}/comments", status_code=status.HTTP_201_CREATED)

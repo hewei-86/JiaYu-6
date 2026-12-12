@@ -308,12 +308,12 @@ export interface RemoteTryonJob {
 
 export interface MembershipOrder {
   id: string
-  status: 'pending' | 'paid'
+  status: 'pending' | 'paid' | 'closed'
   price_cents: number
   created_at: string
   paid_at: string | null
   expires_at: string | null
-  payment_method: 'simulation'
+  payment_method: 'simulation' | 'alipay_sandbox'
 }
 
 export interface MembershipSummary {
@@ -324,6 +324,7 @@ export interface MembershipSummary {
   member_remaining: number
   remaining_quota: number
   simulation_enabled: boolean
+  alipay_sandbox_enabled?: boolean
   orders: MembershipOrder[]
 }
 
@@ -339,9 +340,22 @@ export function simulateMembershipPayment(orderId: string): Promise<MembershipOr
   return apiRequest(`/membership/orders/${encodeURIComponent(orderId)}/simulate-payment`, { method: 'POST' })
 }
 
+export function startAlipaySandboxPayment(orderId: string): Promise<{ checkout_url: string }> {
+  return apiRequest(`/membership/orders/${encodeURIComponent(orderId)}/alipay-checkout`, { method: 'POST' })
+}
+
+export function checkAlipaySandboxPayment(orderId: string): Promise<MembershipOrder> {
+  return apiRequest(`/membership/orders/${encodeURIComponent(orderId)}/alipay-query`, { method: 'POST' })
+}
+
 export async function fetchRemotePosts(): Promise<RemotePost[]> {
   const result = await apiRequest<RemotePostPage>('/posts?limit=30')
   return result.posts
+}
+
+export async function fetchFavoritePage(before: number | null) {
+  const cursor = before === null ? '' : `&before=${before}`
+  return apiRequest<RemotePostPage & { next_cursor: number | null }>(`/users/me/favorites?limit=50${cursor}`)
 }
 
 export async function fetchRemoteColors(): Promise<RemoteColor[]> {
@@ -365,12 +379,14 @@ export async function fetchRemotePost(postId: number): Promise<RemotePost> {
   return apiRequest<RemotePost>(`/posts/${postId}`)
 }
 
-export async function toggleRemoteLike(postId: number): Promise<RemoteLikeResult> {
-  return apiRequest<RemoteLikeResult>(`/posts/${postId}/like`, { method: 'POST' })
+export async function toggleRemoteLike(postId: number, active?: boolean): Promise<RemoteLikeResult> {
+  const query = active === undefined ? '' : `?active=${active}`
+  return apiRequest<RemoteLikeResult>(`/posts/${postId}/like${query}`, { method: 'POST' })
 }
 
-export async function toggleRemoteFavorite(postId: number): Promise<RemoteFavoriteResult> {
-  return apiRequest<RemoteFavoriteResult>(`/posts/${postId}/favorite`, { method: 'POST' })
+export async function toggleRemoteFavorite(postId: number, active?: boolean): Promise<RemoteFavoriteResult> {
+  const query = active === undefined ? '' : `?active=${active}`
+  return apiRequest<RemoteFavoriteResult>(`/posts/${postId}/favorite${query}`, { method: 'POST' })
 }
 
 export async function createRemoteComment(postId: number, content: string): Promise<RemoteComment> {
@@ -430,8 +446,18 @@ export function fetchRemoteAssistantThreads() {
   return apiRequest<{ threads: RemoteAssistantThreadSummary[]; deleted_thread_ids?: number[] }>('/assistant/threads')
 }
 
-export function fetchRemoteAssistantThread(threadId: number) {
-  return apiRequest<RemoteAssistantThread>(`/assistant/threads/${threadId}`)
+export async function fetchRemoteAssistantThread(threadId: number): Promise<RemoteAssistantThread> {
+  type Page = RemoteAssistantThread & { next_before_id?: number | null }
+  const path = `/assistant/threads/${threadId}`
+  const latest = await apiRequest<Page>(path)
+  const pages = [latest.messages]
+  let before = latest.next_before_id
+  while (before) {
+    const page = await apiRequest<Page>(`${path}?before_id=${before}`)
+    pages.push(page.messages)
+    before = page.next_before_id
+  }
+  return { ...latest, messages: pages.reverse().flat() }
 }
 
 export function deleteRemoteAssistantThread(threadId: number) {
@@ -647,7 +673,7 @@ export function saveAiTryonResult(jobId: number): Promise<{ ok: boolean; look_id
 
 export function publishAiTryonResult(
   jobId: number,
-  payload: { title: string; caption: string; tags: string[] },
+  payload: { title: string; caption: string; tags: string[]; request_key?: string },
 ): Promise<{ ok: boolean; post: unknown; look_id: number }> {
   return apiRequest(`/ai-tryon/jobs/${jobId}/publish`, { method: 'POST', data: payload })
 }
@@ -810,8 +836,11 @@ export async function sendChatMessage(
   return mapRemoteChatMessage(raw)
 }
 
-export async function markConversationRead(conversationId: number): Promise<void> {
-  await apiRequest(`/conversations/${conversationId}/read`, { method: 'POST', data: {} })
+export async function markConversationRead(conversationId: number, throughId: number): Promise<number> {
+  const result = await apiRequest<{ remaining?: number }>(
+    `/conversations/${conversationId}/read?through_id=${throughId}`, { method: 'POST', data: {} },
+  )
+  return result.remaining ?? 0
 }
 
 interface RemoteMe extends RemoteAuthor {
@@ -848,6 +877,7 @@ export function changeMyPassword(code: string, password: string): Promise<PhoneL
 }
 
 export interface RemotePostDraft {
+  publish_key?: string | null
   id: number
   title: string
   caption: string
@@ -864,6 +894,7 @@ export interface RemotePostDraft {
 }
 
 export interface DraftPayload {
+  client_key?: string
   title: string
   caption: string
   tags: string[]
@@ -877,6 +908,7 @@ export function mapRemoteDraft(raw: RemotePostDraft): PublishDraft {
   return {
     id: `draft-${raw.id}`,
     remoteId: raw.id,
+    publishKey: raw.publish_key ?? undefined,
     title: raw.title || '',
     caption: raw.caption || '',
     tags: raw.tags || [],
@@ -921,10 +953,13 @@ export async function deleteRemoteDraft(draftId: number): Promise<void> {
   await apiRequest(`/post-drafts/${draftId}`, { method: 'DELETE' })
 }
 
-export async function publishRemoteDraft(draftId: number): Promise<RemotePost> {
+export async function publishRemoteDraft(
+  draftId: number, aiJobId?: number, publishKey?: string,
+  changes?: { title: string; caption: string; tags: string[]; images: string[]; look_id?: number },
+): Promise<RemotePost> {
   const raw = await apiRequest<{ post: RemotePost }>(`/post-drafts/${draftId}/publish`, {
     method: 'POST',
-    data: {},
+    data: aiJobId && publishKey ? { ai_job_id: aiJobId, request_key: publishKey, changes } : {},
   })
   return raw.post
 }

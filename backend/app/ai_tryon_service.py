@@ -4,7 +4,11 @@ import base64
 import binascii
 from io import BytesIO
 from math import sqrt
+import logging
 import mimetypes
+from contextlib import contextmanager
+from datetime import timedelta
+from threading import Event, Thread
 from pathlib import Path
 from typing import Any, TypedDict
 from uuid import uuid4
@@ -12,13 +16,13 @@ from uuid import uuid4
 import httpx
 from langgraph.graph import END, START, StateGraph
 from PIL import Image, ImageChops, ImageOps, ImageStat, UnidentifiedImageError
-from sqlalchemy import update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from .config import settings
 from .db import SessionLocal
 from .membership_service import refund_tryon_quota, utcnow
-from .models import TryonDiagnostics, TryonJob
+from .models import TryonDiagnostics, TryonHeartbeat, TryonJob
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
@@ -237,13 +241,132 @@ def _generate_fitting(client, payload, user_prompt, design_instructions, job_id,
     return result
 
 
+# An interrupted provider request has an unknown outcome. Only submitted jobs
+# can be claimed. A processing job that expires is finalized and refunded.
+PROCESSING_TIMEOUT = timedelta(minutes=15)
+
+
+def _renew_heartbeat(job_id):
+    with SessionLocal.begin() as db:
+        # Both heartbeat and expiry take the job lock first.
+        active = db.execute(update(TryonJob).where(
+            TryonJob.id == job_id, TryonJob.status == "processing",
+        ).values(status="processing"))
+        if active.rowcount != 1:
+            return False
+        db.execute(update(TryonHeartbeat).where(TryonHeartbeat.job_id == job_id).values(renewed_at=utcnow()))
+        return True
+
+
+@contextmanager
+def _provider_heartbeat(job_id):
+    stop = Event()
+
+    def renew():
+        while not stop.wait(30):
+            try:
+                if not _renew_heartbeat(job_id):
+                    return
+            except Exception:
+                logging.getLogger(__name__).exception("Failed to renew try-on heartbeat")
+
+    thread = Thread(target=renew, name=f"tryon-heartbeat-{job_id}", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+
+
+def _fail_processing(db, job_id, message, code):
+    changed = db.execute(update(TryonJob).where(
+        TryonJob.id == job_id, TryonJob.status == "processing",
+    ).values(status="failed", finished_at=utcnow(), error_message=message[:1000]))
+    if changed.rowcount == 1:
+        job = db.get(TryonJob, job_id)
+        diagnostics = db.get(TryonDiagnostics, job_id)
+        if diagnostics is None:
+            diagnostics = TryonDiagnostics(job_id=job_id)
+            db.add(diagnostics)
+        diagnostics.failure_code = code
+        db.flush()
+        refund_tryon_quota(db, job)
+        db.execute(delete(TryonHeartbeat).where(TryonHeartbeat.job_id == job_id))
+    db.commit()
+
+
+def _expire_ai_tryon_jobs():
+    cutoff = utcnow() - PROCESSING_TIMEOUT
+    expired = func.coalesce(TryonHeartbeat.renewed_at, TryonJob.started_at, TryonJob.created_at) <= cutoff
+    with SessionLocal() as db:
+        stale = db.scalars(select(TryonJob.id).outerjoin(TryonHeartbeat).where(
+            TryonJob.provider == "jimeng", TryonJob.status == "processing", expired,
+        ).order_by(TryonJob.id).limit(50)).all()
+        for job_id in stale:
+            # SQLite ignores SELECT FOR UPDATE, so start with a conditional write.
+            active = db.execute(update(TryonJob).where(
+                TryonJob.id == job_id, TryonJob.status == "processing",
+            ).values(status="processing"))
+            if active.rowcount:
+                job = db.get(TryonJob, job_id, with_for_update=True)
+                heartbeat = db.get(TryonHeartbeat, job_id, with_for_update=True)
+                last_seen = heartbeat.renewed_at if heartbeat else (job.started_at or job.created_at)
+                if last_seen <= cutoff:
+                    _fail_processing(db, job_id, "试戴任务已超时，请重新试戴", "worker_timeout")
+                    continue
+            db.commit()
+
+
+def _resume_submitted(stop=None):
+    with SessionLocal() as db:
+        queued = db.scalars(select(TryonJob.id).where(
+            TryonJob.provider == "jimeng", TryonJob.status == "submitted",
+        ).order_by(TryonJob.id).limit(20)).all()
+    for job_id in queued:
+        if stop is not None and stop.is_set():
+            return
+        run_ai_tryon_job(job_id)
+
+
+def recover_ai_tryon_jobs(stop=None):
+    _expire_ai_tryon_jobs()
+    _resume_submitted(stop)
+
+
+@contextmanager
+def tryon_recovery_worker():
+    stop = Event()
+
+    def poll(scan):
+        while not stop.is_set():
+            try:
+                scan()
+            except Exception:
+                logging.getLogger(__name__).exception("Try-on recovery scan failed")
+            stop.wait(30)
+
+    # Provider I/O on a recovered job must not delay expiry of other jobs.
+    threads = [
+        Thread(target=poll, args=(_expire_ai_tryon_jobs,), name="tryon-expiry", daemon=True),
+        Thread(target=poll, args=(lambda: _resume_submitted(stop),), name="tryon-recovery", daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(timeout=1)
+
+
 def run_ai_tryon_job(job_id: int) -> None:
     db: Session = SessionLocal()
-    job = None
-    diagnostics = None
+    claimed = False
     try:
         claim = db.execute(update(TryonJob).where(
-            TryonJob.id == job_id, TryonJob.status.in_(("submitted", "processing")), TryonJob.started_at.is_(None),
+            TryonJob.id == job_id, TryonJob.status == "submitted", TryonJob.provider == "jimeng",
         ).values(status="processing", started_at=utcnow()))
         if claim.rowcount != 1:
             return
@@ -252,9 +375,11 @@ def run_ai_tryon_job(job_id: int) -> None:
         if diagnostics is None:
             diagnostics = TryonDiagnostics(job_id=job_id)
             db.add(diagnostics)
+        db.add(TryonHeartbeat(job_id=job_id, renewed_at=utcnow()))
         diagnostics.attempts = 0
         diagnostics.failure_code = None
         db.commit()
+        claimed = True
         if not settings.jimeng_api_key:
             raise JimengError("服务端未配置 JIMENG_API_KEY", "configuration")
         if not job.hand_asset_url or not job.reference_asset_url:
@@ -275,33 +400,34 @@ def run_ai_tryon_job(job_id: int) -> None:
         }
 
         def record_attempt(attempts: int):
+            active = db.execute(update(TryonJob).where(
+                TryonJob.id == job_id, TryonJob.status == "processing",
+            ).values(status="processing"))
+            if active.rowcount != 1:
+                raise JimengError("试戴任务已结束", "worker_timeout")
             diagnostics.attempts = attempts
             db.commit()
 
-        with httpx.Client(timeout=180) as client:
+        with _provider_heartbeat(job_id), httpx.Client(timeout=180) as client:
             result = _generate_fitting(client, payload, user_prompt, design_instructions, job.id, hand, record_attempt)
-        job.provider_job_id = result["provider_id"]
-        job.result_asset_url = result["result_url"]
-        job.status = "succeeded"
-        job.finished_at = utcnow()
+        changed = db.execute(update(TryonJob).where(
+            TryonJob.id == job_id, TryonJob.status == "processing",
+        ).values(provider_job_id=result["provider_id"], result_asset_url=result["result_url"],
+                 status="succeeded", finished_at=utcnow()))
+        if changed.rowcount == 1:
+            db.execute(delete(TryonHeartbeat).where(TryonHeartbeat.job_id == job_id))
         db.commit()
-    except JimengError as exc:
-        if job:
-            job.status = "failed"
-            job.error_message = str(exc)[:1000]
-            job.finished_at = utcnow()
-            if diagnostics is not None:
-                diagnostics.failure_code = exc.code or "unknown"
-            refund_tryon_quota(db, job)
-            db.commit()
-    except Exception as exc:  # noqa: BLE001 - background task must never crash the server
-        if job:
-            job.status = "failed"
-            job.error_message = f"AI 一键穿戴任务异常：{type(exc).__name__}"[:1000]
-            job.finished_at = utcnow()
-            if diagnostics is not None:
-                diagnostics.failure_code = "provider_timeout" if isinstance(exc, httpx.TimeoutException) else "internal"
-            refund_tryon_quota(db, job)
-            db.commit()
+        if changed.rowcount != 1:
+            _local_path(result["result_url"]).unlink(missing_ok=True)
+    except Exception as exc:
+        db.rollback()
+        if not claimed:
+            raise
+        if isinstance(exc, JimengError):
+            message, code = str(exc), exc.code or "unknown"
+        else:
+            message = f"AI 一键穿戴任务异常：{type(exc).__name__}"
+            code = "provider_timeout" if isinstance(exc, httpx.TimeoutException) else "internal"
+        _fail_processing(db, job_id, message, code)
     finally:
         db.close()

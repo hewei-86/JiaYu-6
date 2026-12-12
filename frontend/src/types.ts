@@ -216,6 +216,7 @@ export type DraftSource = 'manual' | 'ai-tryon' | 'design'
 
 /** 发布草稿：发布弹层里暂存的图片与文案，还没公开。 */
 export interface PublishDraft {
+  publishKey?: string
   id: string
   remoteId?: number
   title: string

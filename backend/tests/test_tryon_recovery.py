@@ -1,5 +1,6 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,12 +13,13 @@ from PIL import Image
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from app import ai_tryon_service as service
 from app.config import settings
 from app.db import Base
 from app.membership_service import refund_tryon_quota
-from app.models import Look, TryonJob, User
-from app.routers import ai_tryon
-from app.schemas import AiTryonCreateRequest
+from app.models import Look, Post, PostDraft, TryonDiagnostics, TryonHeartbeat, TryonJob, User
+from app.routers import ai_tryon, post_drafts
+from app.schemas import AiTryonCreateRequest, AiTryonPublishRequest, PostDraftRequest, TryonDraftRequest
 
 
 class TryonRecoveryTests(TestCase):
@@ -147,3 +149,127 @@ class TryonRecoveryTests(TestCase):
         self.assertEqual(len(tasks.tasks), 1)
         self.assertEqual(len(repeated_tasks.tasks), 0)
         self.assertEqual(self.db.query(TryonJob).count(), 2)
+
+    def test_restart_recovers_submitted_and_fences_expired_provider_response(self):
+        created, _ = self.submit()
+        job_id = created["id"]
+        def delayed_result(client, payload, prompt, instructions, job, hand, record_attempt):
+            record_attempt(1)
+            with self.sessions.begin() as db:
+                db.get(TryonHeartbeat, job_id).renewed_at = service.utcnow() - timedelta(hours=1)
+            service.recover_ai_tryon_jobs()
+            with self.assertRaises(service.JimengError):
+                record_attempt(2)
+            return {"provider_id": "late-response", "result_url": "/media/late.png"}
+
+        with patch.object(service, "SessionLocal", self.sessions), patch.object(
+            service, "_generate_fitting", side_effect=delayed_result,
+        ) as provider:
+            service.recover_ai_tryon_jobs()
+            service.recover_ai_tryon_jobs()
+            service.run_ai_tryon_job(job_id)
+        self.db.expire_all()
+        job = self.db.get(TryonJob, job_id)
+        self.assertEqual(provider.call_count, 1)
+        self.assertEqual(job.status, "failed")
+        self.assertIsNone(job.result_asset_url)
+        self.assertEqual(self.user.generation_quota, 1)
+        self.assertEqual(self.db.get(TryonDiagnostics, job_id).failure_code, "worker_timeout")
+
+    def test_recovery_preserves_fresh_processing_and_completes_submitted(self):
+        first, _ = self.submit()
+        second, _ = self.submit(user=self.other)
+        active = self.db.get(TryonJob, first["id"])
+        active.status, active.started_at = "processing", service.utcnow() - timedelta(hours=1)
+        self.db.add(TryonHeartbeat(job_id=active.id, renewed_at=active.started_at))
+        self.db.commit()
+        with patch.object(service, "SessionLocal", self.sessions), patch.object(
+            service, "_generate_fitting", return_value={"provider_id": "mock", "result_url": "/media/mock.png"},
+        ) as provider:
+            self.assertTrue(service._renew_heartbeat(active.id))
+            service.recover_ai_tryon_jobs()
+            service.recover_ai_tryon_jobs()
+        self.db.expire_all()
+        self.assertEqual(provider.call_count, 1)
+        self.assertEqual(active.status, "processing")
+        self.assertEqual(self.db.get(TryonJob, second["id"]).status, "succeeded")
+
+    def successful_job(self):
+        created, _ = self.submit()
+        job = self.db.get(TryonJob, created["id"])
+        job.status, job.result_asset_url = "succeeded", "/media/ai-tryon/results/generated.png"
+        self.db.commit()
+        return job
+
+    def test_direct_publication_replays_only_same_intent(self):
+        job = self.successful_job()
+        def publish(key=None):
+            tasks = BackgroundTasks()
+            result = ai_tryon.publish_ai_tryon_result(job.id, AiTryonPublishRequest(request_key=key),
+                                                     tasks, self.user, self.db)
+            return result["post"]["id"], len(tasks.tasks)
+        first, scheduled = publish("first")
+        self.assertEqual(scheduled, 1)
+        self.assertEqual(publish("first"), (first, 0))
+        self.assertNotEqual(publish("second")[0], first)
+        legacy, _ = publish()
+        self.assertEqual(publish(), (legacy, 0))
+        self.assertEqual(self.db.query(Look).count(), 3)
+        self.assertEqual(self.db.query(Post).count(), 3)
+
+    def test_draft_replay_after_consumption_cannot_consume_a_new_draft(self):
+        job = self.successful_job()
+        def draft():
+            return ai_tryon.save_ai_tryon_draft(job.id, TryonDraftRequest(), self.user, self.db)["draft"]
+        def publish(d, user):
+            tasks = BackgroundTasks()
+            result = post_drafts.publish_post_draft(d["id"], tasks, user, self.db,
+                post_drafts.DraftPublishRequest(ai_job_id=job.id, request_key=d["publish_key"],
+                    changes=PostDraftRequest(title="已编辑", images=[job.result_asset_url])))
+            return result["post"]["id"], len(tasks.tasks)
+
+        first = draft()
+        post_id, scheduled = publish(first, self.user)
+        self.assertEqual(scheduled, 1)
+        self.assertEqual(self.db.get(Post, post_id).title, "已编辑")
+        self.assertEqual(publish(first, self.user), (post_id, 0))
+        with self.assertRaises(HTTPException):
+            publish(first, self.other)
+        self.db.rollback()
+        next_draft = draft()
+        self.assertNotEqual(first["publish_key"], next_draft["publish_key"])
+        self.assertEqual(publish(first, self.user), (post_id, 0))
+        self.assertEqual(self.db.query(PostDraft).count(), 1)
+        self.assertNotEqual(publish(next_draft, self.user)[0], post_id)
+        self.assertEqual(self.db.query(Post).count(), 2)
+
+    def test_concurrent_publications_create_one_post_and_one_index_task(self):
+        engine = create_engine(f"sqlite:///{Path(self.folder, 'publish.db').as_posix()}")
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        sessions = sessionmaker(bind=engine, autoflush=False)
+        with sessions.begin() as db:
+            user = User(nickname="验证", handle="@publish")
+            db.add(user)
+            db.flush()
+            job = TryonJob(user_id=user.id, status="succeeded", result_asset_url="/media/job.png")
+            db.add(job)
+            db.flush()
+            user_id, job_id = user.id, job.id
+        barrier = Barrier(2)
+
+        def publish():
+            with sessions() as db:
+                user = db.get(User, user_id)
+                tasks = BackgroundTasks()
+                barrier.wait(timeout=5)
+                reply = ai_tryon.publish_ai_tryon_result(job_id, AiTryonPublishRequest(request_key="same"),
+                                                        tasks, user, db)
+                return reply["post"]["id"], len(tasks.tasks)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            left, right = [f.result(timeout=10) for f in [pool.submit(publish), pool.submit(publish)]]
+        self.assertEqual(left[0], right[0])
+        self.assertEqual(left[1] + right[1], 1)
+        with sessions() as db:
+            self.assertEqual(db.query(Post).count(), 1)
+            self.assertEqual(db.query(Look).count(), 1)

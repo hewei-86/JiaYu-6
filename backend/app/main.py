@@ -51,7 +51,10 @@ async def lifespan(app: FastAPI):
     _ensure_columns()
     with SessionLocal() as db:
         seed_database(db)
-    yield
+    from .ai_tryon_service import tryon_recovery_worker
+
+    with tryon_recovery_worker():
+        yield
 
 
 app = FastAPI(
@@ -79,7 +82,11 @@ app.include_router(nearby.router)
 app.include_router(membership.router)
 app.include_router(admin.router)
 app.include_router(salon_business.router)
-app.mount("/media", StaticFiles(directory=str(_media_dir())), name="media")
+for public_folder in ("avatars", "posts", "ai-tryon/results"):
+    directory = _media_dir() / public_folder
+    directory.mkdir(parents=True, exist_ok=True)
+    app.mount(f"/media/{public_folder}", StaticFiles(directory=str(directory)),
+              name="media-" + public_folder.replace("/", "-"))
 
 
 @app.get("/")

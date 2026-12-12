@@ -1,13 +1,15 @@
 """Semantic index of public community posts. SQL is the source of truth."""
 from hashlib import sha256
 import logging
+from uuid import uuid4
 
 import httpx
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from .config import settings
 from .db import SessionLocal
-from .models import Look, Post, utcnow
+from .models import CommunityIndexPoint, Look, Post, utcnow
 
 logger = logging.getLogger(__name__)
 RANK_LIMIT = 20
@@ -30,16 +32,23 @@ def public_works(db: Session):
     )
 
 
-def document(post: Post, look: Look) -> str:
-    nails = look.nails or {}
-    finishes = {
-        FINISH_NAMES.get(nail.get("finish"), "") for hand in ("left", "right")
-        for nail in (nails.get(hand) or []) if isinstance(nail, dict)
+def nail_finishes(nails) -> set[str]:
+    if not isinstance(nails, dict):
+        return set()
+    return {
+        nail["finish"]
+        for hand in ("left", "right") if isinstance(nails.get(hand), list)
+        for nail in nails[hand]
+        if isinstance(nail, dict) and isinstance(nail.get("finish"), str)
     }
+
+
+def document(post: Post, look: Look) -> str:
+    finishes = {FINISH_NAMES[key] for key in nail_finishes(look.nails) if key in FINISH_NAMES}
     return "\n".join([
         post.title or "", (post.caption or "")[:2000], " ".join(post.tags or []),
         look.name or "", look.subtitle or "", SHAPE_NAMES.get(look.shape, look.shape or ""),
-        " ".join(sorted(finishes - {""})),
+        " ".join(sorted(finishes)),
     ])
 
 
@@ -47,10 +56,14 @@ def _fingerprint(text: str) -> str:
     return sha256(text.encode("utf-8")).hexdigest()
 
 
-def _collection_url() -> str:
+def _collection_name() -> str:
     # A changed model or dimension gets a separate collection.
     namespace = f"{settings.community_embedding_model}:{settings.community_embedding_dimensions}"
-    return f"{settings.qdrant_url.rstrip('/')}/collections/community_posts_v1_{_fingerprint(namespace)[:12]}"
+    return f"community_posts_v1_{_fingerprint(namespace)[:12]}"
+
+
+def _collection_url() -> str:
+    return f"{settings.qdrant_url.rstrip('/')}/collections/{_collection_name()}"
 
 
 def _embed(client: httpx.Client, texts: list[str]) -> list[list[float]]:
@@ -82,91 +95,184 @@ def _ensure_collection(client: httpx.Client) -> None:
     response.raise_for_status()
 
 
-def _upsert(client: httpx.Client, rows) -> None:
-    texts = [document(post, look) for post, look in rows]
-    vectors = _embed(client, texts)
+def _upsert(client: httpx.Client, documents: dict[int, str], point_ids: dict[int, str]) -> None:
+    vectors = _embed(client, list(documents.values()))
     points = [
-        {"id": post.id, "vector": vector, "payload": {"fingerprint": _fingerprint(text)}}
-        for (post, _), text, vector in zip(rows, texts, vectors, strict=True)
+        {"id": point_ids[post_id], "vector": vector, "payload": {"post_id": post_id, "fingerprint": _fingerprint(text)}}
+        for (post_id, text), vector in zip(documents.items(), vectors, strict=True)
     ]
     response = client.put(f"{_collection_url()}/points", params={"wait": "true"}, json={"points": points})
     response.raise_for_status()
-    now = utcnow()
-    for post, _ in rows:
-        post.embedding_status, post.indexed_at = "indexed", now
 
 
-def semantic_ranks(query: str, candidates) -> dict[int, int]:
-    if not candidates or not enabled():
-        return {}
-    catalog = {post.id: (post, look) for post, look in candidates}
+def semantic_points(query: str) -> list[tuple[int, int | str, str]]:
+    if not enabled():
+        return []
     try:
         with httpx.Client(timeout=httpx.Timeout(5.0, connect=1.5)) as client:
             url = _collection_url()
             collection = client.get(url)
             if collection.status_code == 404:
-                return {}
+                return []
             collection.raise_for_status()
             vector = _embed(client, [query[-2500:]])[0]
-            response = client.post(f"{url}/points/query", json={
-                "query": vector, "limit": RANK_LIMIT, "with_payload": True,
-                "score_threshold": 0.35,
-            })
-            response.raise_for_status()
-            ranks = {}
-            for point in response.json()["result"]["points"]:
-                post_id = point["id"]
-                if post_id in catalog and (point.get("payload") or {}).get("fingerprint") == _fingerprint(
-                    document(*catalog[post_id])
-                ):
-                    ranks[post_id] = len(ranks) + 1
-            return ranks
+            size = RANK_LIMIT * 2
+            search = {"query": vector, "limit": size, "with_payload": True, "score_threshold": 0.35}
+            hits, seen = [], set()
+            for _ in range(3):
+                response = client.post(f"{url}/points/query", json=search)
+                response.raise_for_status()
+                batch = response.json()["result"]["points"][:size]
+                for point in batch:
+                    payload = point.get("payload") or {}
+                    point_id = point["id"]
+                    post_id = payload.get("post_id", point_id)
+                    if isinstance(post_id, int) and isinstance(payload.get("fingerprint"), str):
+                        hits.append((post_id, point_id, payload["fingerprint"]))
+                        seen.add(post_id)
+                if len(batch) < size or len(seen) >= RANK_LIMIT or not seen:
+                    break
+                # A crashed operation can leave an unreferenced point. Skip already represented
+                # posts on the next page so many copies of one work cannot occupy every result.
+                search["filter"] = {"must_not": [
+                    {"key": "post_id", "match": {"any": sorted(seen)}}, {"has_id": sorted(seen)},
+                ]}
+            return hits
     except INDEX_ERRORS as error:
         logger.warning("Community vector search unavailable (%s)", type(error).__name__)
+        return []
+
+
+def current_points(db: Session, hits) -> list:
+    post_ids = {post_id for post_id, _, _ in hits}
+    if not post_ids:
+        return []
+    current = dict(db.query(CommunityIndexPoint.post_id, CommunityIndexPoint.point_id).filter(
+        CommunityIndexPoint.collection == _collection_name(), CommunityIndexPoint.post_id.in_(post_ids)).all())
+    # Existing installations have numeric point IDs until each post is reindexed.
+    return [hit for hit in hits if hit[1] == current.get(hit[0], hit[0])]
+
+
+def semantic_ranks(query: str, candidates, points=None) -> dict[int, int]:
+    if not candidates:
         return {}
+    points = semantic_points(query) if points is None else points
+    catalog = {post.id: (post, look) for post, look in candidates}
+    ranks = {}
+    for key, _, fingerprint in points:
+        if key not in ranks and key in catalog and fingerprint == _fingerprint(document(*catalog[key])):
+            ranks[key] = len(ranks) + 1
+            if len(ranks) == RANK_LIMIT:
+                break
+    return ranks
+
+
+def _snapshot(db: Session, post_ids) -> dict[int, str | None]:
+    visible = {post.id: document(post, look) for post, look in
+               public_works(db).populate_existing().filter(Post.id.in_(post_ids)).all()}
+    return {post_id: visible.get(post_id) for post_id in post_ids}
+
+
+def _sync_batch(db: Session, client: httpx.Client, post_ids, *, collection_ready=False) -> tuple[int, int]:
+    indexed = failed = 0
+    pending = sorted(set(post_ids))
+    for _ in range(3):
+        if not pending:
+            break
+        documents = _snapshot(db, pending)
+        original_points = dict(db.query(CommunityIndexPoint.post_id, CommunityIndexPoint.point_id).filter(
+            CommunityIndexPoint.collection == _collection_name(), CommunityIndexPoint.post_id.in_(pending)).all())
+        db.rollback()
+        active = {key: text for key, text in documents.items() if text is not None}
+        point_ids = {key: str(uuid4()) for key in active}
+        uploaded = False
+        if active:
+            try:
+                if not collection_ready:
+                    _ensure_collection(client)
+                    collection_ready = True
+                _upsert(client, active, point_ids)
+                uploaded = True
+            except INDEX_ERRORS as error:
+                logger.warning("Community index upsert failed (%s)", type(error).__name__)
+
+        # Each upload gets an immutable ID. Only a validated SQL pointer makes it searchable.
+        # Taking a short write lock first provides the same ordering on SQLite and MySQL.
+        db.execute(update(Post).where(Post.id.in_(pending)).values(
+            embedding_status=Post.embedding_status, updated_at=Post.updated_at))
+        current = _snapshot(db, pending)
+        pointers = {p.post_id: p for p in db.query(CommunityIndexPoint).filter(
+            CommunityIndexPoint.collection == _collection_name(), CommunityIndexPoint.post_id.in_(pending)).all()}
+        retry = []
+        obsolete = set()
+        for key, text in documents.items():
+            if current[key] != text:
+                if key in point_ids:
+                    obsolete.add(point_ids[key])
+                retry.append(key)
+                continue
+            previous = pointers.get(key)
+            if text is not None and not uploaded:
+                obsolete.add(point_ids[key])
+                if previous and previous.point_id != original_points.get(key):
+                    # A concurrent worker completed successfully while our provider call failed.
+                    # Preserve its status and timestamp while reporting our failed rebuild attempt.
+                    failed += 1
+                    continue
+                status = "failed"
+            else:
+                obsolete.add(key)  # Legacy numeric IDs are never reused by new writers.
+                if previous:
+                    obsolete.add(previous.point_id)
+                if text is None:
+                    status = "hidden"
+                    if previous:
+                        db.delete(previous)
+                else:
+                    status = "indexed"
+                    if previous:
+                        previous.point_id = point_ids[key]
+                    else:
+                        db.add(CommunityIndexPoint(post_id=key, collection=_collection_name(), point_id=point_ids[key]))
+            db.execute(update(Post).where(Post.id == key).values(
+                embedding_status=status, indexed_at=utcnow() if status == "indexed" else None,
+                updated_at=Post.updated_at))
+            indexed += status == "indexed"
+            failed += status == "failed"
+        db.commit()
+        if obsolete:
+            try:
+                response = client.post(f"{_collection_url()}/points/delete", params={"wait": "true"},
+                                       json={"points": list(obsolete)})
+                if response.status_code != 404:
+                    response.raise_for_status()
+            except INDEX_ERRORS as error:
+                logger.warning("Community obsolete point cleanup failed (%s)", type(error).__name__)
+        pending = retry
+    failed += len(pending)
+    return indexed, failed
 
 
 def sync_posts(*post_ids: int) -> None:
     if not post_ids or not enabled():
         return
     with SessionLocal() as db, httpx.Client(timeout=httpx.Timeout(8.0, connect=2.0)) as client:
-        for post_id in post_ids:
-            post = db.get(Post, post_id, with_for_update=True)
-            if post is None:
-                continue
-            try:
-                if post.status == "published" and post.visibility == "public":
-                    look = db.get(Look, post.look_id)
-                    if look is not None:
-                        _ensure_collection(client)
-                        _upsert(client, [(post, look)])
-                else:
-                    response = client.post(f"{_collection_url()}/points/delete",
-                                           params={"wait": "true"}, json={"points": [post_id]})
-                    if response.status_code != 404:
-                        response.raise_for_status()
-                    post.embedding_status, post.indexed_at = "hidden", None
-            except INDEX_ERRORS as error:
-                logger.warning("Community index sync failed for post %s (%s)", post_id, type(error).__name__)
-                post.embedding_status, post.indexed_at = "failed", None
-            db.commit()
+        for offset in range(0, len(post_ids), BATCH_SIZE):
+            _sync_batch(db, client, post_ids[offset:offset + BATCH_SIZE])
 
 
 def rebuild_public_index(db: Session) -> tuple[int, int]:
     indexed = failed = last_id = 0
+    db.rollback()
     with httpx.Client(timeout=httpx.Timeout(8.0, connect=2.0)) as client:
         _ensure_collection(client)
         while True:
-            rows = public_works(db).filter(Post.id > last_id).order_by(Post.id).limit(BATCH_SIZE).all()
-            if not rows:
+            ids = [post_id for (post_id,) in public_works(db).with_entities(Post.id)
+                   .filter(Post.id > last_id).order_by(Post.id).limit(BATCH_SIZE).all()]
+            if not ids:
+                db.rollback()
                 return indexed, failed
-            last_id = rows[-1][0].id
-            try:
-                _upsert(client, rows)
-                indexed += len(rows)
-            except INDEX_ERRORS as error:
-                logger.warning("Community index batch failed (%s)", type(error).__name__)
-                for post, _ in rows:
-                    post.embedding_status, post.indexed_at = "failed", None
-                failed += len(rows)
-            db.commit()
+            last_id = ids[-1]
+            done, errors = _sync_batch(db, client, ids, collection_ready=True)
+            indexed += done
+            failed += errors

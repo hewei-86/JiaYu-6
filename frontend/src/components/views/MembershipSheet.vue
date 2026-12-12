@@ -30,7 +30,16 @@
 
           <text v-if="error" class="member-error" role="alert">{{ error }}</text>
           <text v-else-if="!summary && busy" class="member-status" role="status">正在加载会员信息…</text>
-          <view v-if="summary?.simulation_enabled" class="simulation-box">
+          <view v-if="summary?.alipay_sandbox_enabled && webCheckout" class="simulation-box">
+            <text class="simulation-note">支付宝沙箱 · 使用测试余额</text>
+            <button v-if="!summary.active" class="member-primary" :disabled="busy" @tap="startSandbox">
+              {{ busy ? '处理中…' : sandboxOrder ? '继续前往支付宝沙箱' : '前往支付宝沙箱' }}
+            </button>
+            <button v-if="sandboxOrder" class="member-retry" :disabled="busy" @tap="checkSandbox">查询支付结果</button>
+            <text v-if="paymentStatus" class="member-status" role="status">{{ paymentStatus }}</text>
+          </view>
+          <text v-else-if="summary?.alipay_sandbox_enabled && !summary.active" class="member-status">请在电脑浏览器完成支付宝沙箱支付。</text>
+          <view v-else-if="summary?.simulation_enabled" class="simulation-box">
             <text class="simulation-note">本地模拟支付 · 不会扣款</text>
             <button v-if="!summary.active" class="member-primary" :disabled="busy" @tap="checkout">
               {{ busy ? '处理中…' : pendingOrder ? '确认模拟支付' : '创建模拟订单' }}
@@ -43,7 +52,7 @@
             <text class="orders-heading">订单记录</text>
             <view v-for="order in summary.orders" :key="order.id" class="order-row">
               <view class="order-copy">
-                <text>{{ order.status === 'paid' ? '模拟支付成功' : '待模拟支付' }}</text>
+                <text>{{ orderLabel(order) }}</text>
                 <text class="order-time">{{ formatDate(order.paid_at || order.created_at) }}</text>
               </view>
               <text>{{ price(order.price_cents) }}</text>
@@ -58,14 +67,27 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import {
-  createMembershipOrder, getMembership, simulateMembershipPayment, type MembershipSummary,
+  checkAlipaySandboxPayment, createMembershipOrder, getMembership, simulateMembershipPayment, startAlipaySandboxPayment,
+  type MembershipOrder, type MembershipSummary,
 } from '../../services/api'
 
 const emit = defineEmits<{ (event: 'close'): void }>()
 const summary = ref<MembershipSummary | null>(null)
 const busy = ref(false)
 const error = ref('')
-const pendingOrder = computed(() => summary.value?.orders.find((order) => order.status === 'pending'))
+const paymentStatus = ref('')
+const pendingOrder = computed(() => summary.value?.orders.find(order => order.status === 'pending' && order.payment_method === 'simulation'))
+const sandboxOrder = computed(() => summary.value?.orders.find(order => order.status === 'pending' && order.payment_method === 'alipay_sandbox'))
+let webCheckout = false
+// #ifdef H5
+webCheckout = true
+// #endif
+
+function orderLabel(order: MembershipOrder) {
+  if (order.payment_method === 'simulation') return order.status === 'paid' ? '模拟支付成功' : '待模拟支付'
+  if (order.status === 'paid') return '支付宝沙箱已支付'
+  return order.status === 'closed' ? '沙箱订单已关闭' : '支付宝沙箱待支付'
+}
 
 function price(cents: number) {
   return `¥${(cents / 100).toFixed(2)}`
@@ -105,11 +127,48 @@ function checkout() {
   })
 }
 
+function startSandbox() {
+  // #ifdef H5
+  if (!summary.value?.alipay_sandbox_enabled || summary.value.active || busy.value) return
+  void run(async () => {
+    const order = sandboxOrder.value || await createMembershipOrder()
+    const payment = await startAlipaySandboxPayment(order.id)
+    const url = new URL(payment.checkout_url)
+    if (url.origin !== 'https://openapi-sandbox.dl.alipaydev.com' || url.pathname !== '/gateway.do') {
+      throw new Error('支付宝收银台地址无效')
+    }
+    window.location.assign(url.href)
+  })
+  // #endif
+}
+
+function checkSandbox() {
+  const order = sandboxOrder.value
+  if (!order) return
+  paymentStatus.value = ''
+  return run(async () => {
+    const result = await checkAlipaySandboxPayment(order.id)
+    paymentStatus.value = result.status === 'paid' ? '已确认到账，会员已开通。' :
+      result.status === 'closed' ? '订单已关闭，可以重新下单。' : '暂未确认付款，可支付后再查询。'
+  })
+}
+
 function close() {
   if (!busy.value) emit('close')
 }
 
-onMounted(() => { void refresh() })
+onMounted(async () => {
+  await refresh()
+  // #ifdef H5
+  const url = new URL(window.location.href)
+  if (url.searchParams.get('alipay_return') === '1') {
+    for (const key of ['alipay_return', 'out_trade_no', 'trade_no', 'sign', 'sign_type', 'app_id', 'auth_app_id', 'total_amount',
+      'charset', 'method', 'version', 'seller_id', 'timestamp']) url.searchParams.delete(key)
+    window.history.replaceState(window.history.state, '', url)
+    if (sandboxOrder.value) void checkSandbox()
+  }
+  // #endif
+})
 </script>
 
 <style scoped>

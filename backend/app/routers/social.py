@@ -201,19 +201,17 @@ def mark_read(
     conversation_id: int,
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    through_id: int | None = None,
 ):
     conversation = _conversation_or_404(db, conversation_id, current.id)
     now = datetime.utcnow()
-    rows = (
-        db.query(DirectMessage)
-        .filter(
-            DirectMessage.conversation_id == conversation.id,
-            DirectMessage.sender_id != current.id,
-            DirectMessage.read_at.is_(None),
-        )
-        .all()
+    unread = db.query(DirectMessage).filter(
+        DirectMessage.conversation_id == conversation.id,
+        DirectMessage.sender_id != current.id,
+        DirectMessage.read_at.is_(None),
     )
-    for item in rows:
-        item.read_at = now
+    if through_id is not None:
+        unread = unread.filter(DirectMessage.id <= through_id)
+    count = unread.update({DirectMessage.read_at: now}, synchronize_session=False)
     db.commit()
-    return {"ok": True, "read": len(rows)}
+    return {"ok": True, "read": count, "remaining": _unread_count(db, conversation.id, current.id)}

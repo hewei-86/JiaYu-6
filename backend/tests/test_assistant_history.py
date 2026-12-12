@@ -5,7 +5,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.db import Base
-from app.models import AssistantThread, User
+from app.models import AssistantMessage, AssistantThread, User
 from app.routers import assistant
 from app.schemas import AssistantMessageRequest
 from app import salon_models  # Registers the models before creating test tables.
@@ -40,3 +40,22 @@ class AssistantHistoryTests(TestCase):
             with self.assertRaises(HTTPException) as closed:
                 assistant.send_message(identifier, AssistantMessageRequest(content="Continue"), owner, db)
             self.assertEqual(closed.exception.status_code, 404)
+
+    def test_page_cursor_preserves_complete_order_and_excludes_new_messages(self):
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        with Session(engine) as db:
+            owner = User(id=1, nickname="Owner", handle="@owner")
+            thread = AssistantThread(id=1, user_id=1)
+            db.add_all([owner, thread])
+            db.add_all(AssistantMessage(thread_id=1, role="user", content=str(i)) for i in range(105))
+            db.commit()
+            latest = assistant.get_thread(1, owner, db)
+            self.assertEqual(len(latest["messages"]), 100)
+            db.add(AssistantMessage(thread_id=1, role="user", content="later"))
+            db.commit()
+            earlier = assistant.get_thread(1, owner, db, before_id=latest["next_before_id"])
+            self.assertIsNone(earlier["next_before_id"])
+            combined = earlier["messages"] + latest["messages"]
+            self.assertEqual([m["content"] for m in combined], [str(i) for i in range(105)])

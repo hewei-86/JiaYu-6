@@ -1,3 +1,5 @@
+import base64
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -5,13 +7,19 @@ from tempfile import TemporaryDirectory
 from threading import Barrier
 from unittest import TestCase
 from unittest.mock import patch
+from urllib.parse import parse_qsl, urlsplit
 
-from fastapi import BackgroundTasks, HTTPException
+import httpx
+from Crypto.Hash import SHA256
+from Crypto.PublicKey import RSA
+from Crypto.Signature import pkcs1_15
+from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.db import Base
+from app.db import Base, get_db
 from app.models import TryonJob, User
 from app.schemas import AiTryonCreateRequest
 
@@ -37,7 +45,11 @@ class MembershipTests(TestCase):
         return service, router
 
     def enable_simulation(self):
-        return patch.dict(vars(settings), {"environment": "development", "allow_simulated_membership_payment": True})
+        return patch.dict(vars(settings), {
+            "environment": "development",
+            "allow_simulated_membership_payment": True,
+            "alipay_sandbox_enabled": False,
+        })
 
     def test_payment_is_account_scoped_idempotent_and_grants_30_days(self):
         service, router = self.modules()
@@ -72,6 +84,94 @@ class MembershipTests(TestCase):
             with self.assertRaises(HTTPException) as blocked:
                 router.create_order(self.user, self.db)
             self.assertEqual(blocked.exception.status_code, 404)
+
+    def test_sandbox_payment_validates_amount_and_is_idempotent(self):
+        service, router = self.modules()
+        configured = {
+            "environment": "development", "allow_simulated_membership_payment": True,
+            "alipay_sandbox_enabled": True, "alipay_app_id": "test-app", "alipay_seller_id": "test-seller",
+            "alipay_private_key_file": "app.txt", "alipay_public_key_file": "alipay.txt",
+        }
+        with patch.dict(vars(settings), configured):
+            order = router.create_order(self.user, self.db)
+            self.assertEqual(order["payment_method"], "alipay_sandbox")
+            self.assertFalse(router.get_membership(self.user, self.db)["simulation_enabled"])
+            payload = {"out_trade_no": order["id"], "trade_no": "transaction-1", "total_amount": "0.01",
+                       "trade_status": "TRADE_SUCCESS", "app_id": "test-app", "seller_id": "test-seller"}
+            with self.assertRaises(HTTPException):
+                router.apply_sandbox_payment(self.db, payload, notification=True)
+            self.db.rollback()
+            self.assertFalse(router.get_membership(self.user, self.db)["active"])
+            payload["total_amount"] = "12.90"
+            first = router.apply_sandbox_payment(self.db, payload, notification=True)
+            second = router.apply_sandbox_payment(self.db, payload, notification=True)
+            self.assertEqual(first.paid_at, second.paid_at)
+            self.assertEqual(service.remaining_tryons(self.db, self.user), 23)
+
+    def test_sandbox_checkout_and_query_verify_rsa2(self):
+        from app import alipay_sandbox
+
+        key = RSA.generate(2048)
+        with TemporaryDirectory() as folder:
+            private_file = Path(folder) / "app.txt"
+            public_file = Path(folder) / "alipay.txt"
+            private_file.write_bytes(key.export_key())
+            public_file.write_bytes(key.public_key().export_key())
+            with patch.dict(vars(settings), {"alipay_private_key_file": str(private_file), "alipay_public_key_file": str(public_file)}):
+                url = alipay_sandbox.checkout_url("a" * 32, 1290)
+                fields = dict(parse_qsl(urlsplit(url).query))
+                sign = fields.pop("sign")
+                plain = "&".join(f"{name}={value}" for name, value in sorted(fields.items()))
+                pkcs1_15.new(key.public_key()).verify(SHA256.new(plain.encode()), base64.b64decode(sign))
+                self.assertEqual(json.loads(fields["biz_content"])["total_amount"], "12.90")
+                self.assertEqual(fields["method"], "alipay.trade.page.pay")
+                self.assertEqual(urlsplit(url).hostname, "openapi-sandbox.dl.alipaydev.com")
+                body = '{"code":"10000","trade_status":"TRADE_SUCCESS","total_amount":12.90}'
+                signature = base64.b64encode(pkcs1_15.new(key).sign(SHA256.new(body.encode()))).decode()
+
+                def response(content):
+                    raw = '{"alipay_trade_query_response":' + content + ',"sign":"' + signature + '"}'
+                    return httpx.Response(200, content=raw, request=httpx.Request("GET", alipay_sandbox.GATEWAY))
+
+                with patch.object(alipay_sandbox.httpx, "get", return_value=response(body)):
+                    self.assertEqual(alipay_sandbox.query_trade("a" * 32)["trade_status"], "TRADE_SUCCESS")
+                with patch.object(alipay_sandbox.httpx, "get", return_value=response(body.replace("12.90", "0.01"))):
+                    with self.assertRaises(alipay_sandbox.SandboxError):
+                        alipay_sandbox.query_trade("a" * 32)
+
+    def test_sandbox_notification_rejects_forgery_before_activating_membership(self):
+        _, router = self.modules()
+        provider = RSA.generate(2048)
+        with TemporaryDirectory() as folder:
+            public_file = Path(folder) / "alipay.txt"
+            public_file.write_bytes(provider.public_key().export_key())
+            with patch.dict(vars(settings), {
+                "environment": "development", "alipay_sandbox_enabled": True,
+                "alipay_app_id": "test-app", "alipay_seller_id": "test-seller",
+                "alipay_public_key_file": str(public_file), "alipay_private_key_file": "unused",
+            }):
+                order = router.create_order(self.user, self.db)
+                web = FastAPI()
+                web.include_router(router.router)
+
+                def test_db():
+                    with Session(self.engine) as db:
+                        yield db
+
+                web.dependency_overrides[get_db] = test_db
+                notify = f"{settings.api_prefix}/membership/alipay/notify"
+                form = {"app_id": "test-app", "seller_id": "test-seller", "out_trade_no": order["id"],
+                        "trade_no": "sandbox-trade", "total_amount": "12.90", "trade_status": "TRADE_SUCCESS"}
+                plain = "&".join(f"{key}={value}" for key, value in sorted(form.items()))
+                valid_sign = base64.b64encode(pkcs1_15.new(provider).sign(SHA256.new(plain.encode()))).decode()
+                with TestClient(web) as client:
+                    self.assertEqual(client.post(notify, data={**form, "sign": "AAAA", "sign_type": "RSA2"}).text, "failure")
+                    self.assertFalse(router.get_membership(self.user, self.db)["active"])
+                    signed = {**form, "sign": valid_sign, "sign_type": "RSA2"}
+                    self.assertEqual(client.post(notify, data=signed).text, "success")
+                    self.assertEqual(client.post(notify, data=signed).text, "success")
+                    self.db.expire_all()
+                    self.assertTrue(router.get_membership(self.user, self.db)["active"])
 
     def test_tryon_uses_member_balance_and_refund_does_not_credit_a_renewal(self):
         service, router = self.modules()

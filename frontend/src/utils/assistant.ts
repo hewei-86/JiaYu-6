@@ -17,6 +17,7 @@ const EXPLANATION = /区别|是什么|原理|怎么做|教程|怎么卸|怎么�
 const NO_CARDS = /只(?:用文字|给建议|要文字|回答问题)|(?:不要|不用|别)(?:发|给|推荐|显示|放)?(?:推荐)?(?:卡片|图片|图)/
 const SHOW_REFERENCE = /试戴|打开|再看|链接/
 const GENERIC_WORDS = /换一批|换几套|换别的|再换|还有别的|还有其他|帮我|给我|想看|看看|推荐|款式|美甲|甲片|什么|好看|最近|流行|[请找挑选几一款套个有吗吧看些点？?！!。\s]/g
+const MY_PUBLISHED_POSTS = /^(?:请)?(?:能不能|能否)?(?:帮我|给我)?(?:找一下|找|搜一下|搜索|搜|打开|看一下|看看|想看|看)\s*(?:我(?:自己|之前|刚才|刚刚)?(?:发布|发过|发|上传)的|我的(?:社区)?(?:帖子|作品))/
 
 export function recommendationIntent(query: string, hasRecentCards: boolean): 'text' | 'reference' | 'recommend' {
   if (NO_CARDS.test(query)) return 'text'
@@ -151,6 +152,9 @@ export function buildLocalAssistantReply(
   lastCardIds = previousIds,
   hasRecentCards = lastCardIds.length > 0,
 ): AssistantReply {
+  if (MY_PUBLISHED_POSTS.test(query.trim())) {
+    return { content: '暂时无法联网查找你发布的帖子。请稍后重试，或在「我的」里查看作品。', cards: [], followups: [] }
+  }
   const intent = recommendationIntent(query, hasRecentCards)
   const ordinal = CARD_POSITION.exec(query)
   const position = ordinal ? '一二三'.indexOf(ordinal[1]) + 1 || Number(ordinal[1]) : 0

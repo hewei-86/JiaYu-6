@@ -146,7 +146,7 @@
 import { computed, ref } from 'vue'
 import LookArtwork from '../LookArtwork.vue'
 import { lookStatus, useAppStore } from '../../composables/useAppStore'
-import { imageToDataUrl } from '../../utils/image'
+import { durableDraftImage, isRemoteDraftImage } from '../../utils/image'
 import { uploadImageData } from '../../services/api'
 import type { Look } from '../../types'
 
@@ -264,12 +264,12 @@ async function uploadAll(): Promise<string[]> {
   const urls: string[] = []
   for (let index = 0; index < images.value.length; index += 1) {
     const source = images.value[index]
-    if (/^https?:\/\//.test(source)) {
+    if (isRemoteDraftImage(source)) {
       urls.push(source)
       continue
     }
     if (!online && urls.length >= 3) break
-    const dataUrl = await imageToDataUrl(source)
+    const dataUrl = await durableDraftImage(source)
     urls.push(online ? await uploadImageData(dataUrl) : dataUrl)
     progress.value = index + 1
   }
@@ -286,13 +286,17 @@ async function saveDraft() {
   let urls = images.value.slice()
   let uploadFailed = false
   try {
-    if (s.backendStatus === 'online' && images.value.some((item) => !/^https?:\/\//.test(item))) {
+    if (s.backendStatus === 'online' && images.value.some(item => !isRemoteDraftImage(item))) {
       try {
         urls = await uploadAll()
       } catch (error) {
         console.warn('draft image upload failed', error)
         uploadFailed = true
       }
+    }
+    if (uploadFailed || s.backendStatus !== 'online') {
+      urls = []
+      for (const source of images.value) urls.push(await durableDraftImage(source))
     }
     const saved = await app.savePublishDraft(
       {
@@ -362,6 +366,10 @@ async function submit() {
       caption: caption.value,
       tags: selectedTags.value,
       images: urls,
+    }
+    if (editing?.remoteId && editing.aiJobId && editing.publishKey && !editing.pendingSync && s.backendStatus === 'online') {
+      await app.publishDraft(editing.id, { ...payload, lookId: selectedLookId.value })
+      return
     }
     if (editing) {
       // 编辑草稿时先写回最新内容，再走草稿发布接口，草稿会被服务端消费掉

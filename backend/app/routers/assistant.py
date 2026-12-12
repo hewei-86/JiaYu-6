@@ -68,21 +68,22 @@ def create_thread(current: User = Depends(get_current_user), db: Session = Depen
 
 
 @router.get("/assistant/threads/{thread_id}")
-def get_thread(thread_id: int, current: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_thread(thread_id: int, current: User = Depends(get_current_user), db: Session = Depends(get_db),
+               before_id: int | None = None):
     thread = db.get(AssistantThread, thread_id)
     if not thread or thread.user_id != current.id or thread.status != "active":
         raise HTTPException(status_code=404, detail="对话不存在")
-    messages = (
-        db.query(AssistantMessage)
-        .filter(AssistantMessage.thread_id == thread.id)
-        .order_by(AssistantMessage.created_at.asc(), AssistantMessage.id.asc())
-        .all()
-    )
+    messages = db.query(AssistantMessage).filter(AssistantMessage.thread_id == thread.id)
+    if before_id is not None:
+        messages = messages.filter(AssistantMessage.id < before_id)
+    page = messages.order_by(AssistantMessage.id.desc()).limit(101).all()
+    messages = page[:100][::-1]
     return {
         "id": thread.id,
         "title": thread.title,
         "created_at": iso(thread.created_at),
         "messages": [_message_payload(message) for message in messages],
+        "next_before_id": messages[0].id if len(page) > 100 else None,
     }
 
 
@@ -96,12 +97,7 @@ def send_message(
     thread = db.get(AssistantThread, thread_id)
     if not thread or thread.user_id != current.id or thread.status != "active":
         raise HTTPException(status_code=404, detail="对话不存在")
-    result = create_reply(db, thread, payload)
-    return {
-        "thread_id": thread.id,
-        "title": thread.title,
-        **result,
-    }
+    return {"thread_id": thread_id, **create_reply(db, thread, payload)}
 
 
 @router.delete("/assistant/threads/{thread_id}", status_code=status.HTTP_204_NO_CONTENT)

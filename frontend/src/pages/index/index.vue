@@ -30,7 +30,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { onHide, onShow } from '@dcloudio/uni-app'
 import BottomNav from '../../components/BottomNav.vue'
 import LoginView from '../../components/views/LoginView.vue'
@@ -52,6 +52,13 @@ import { useAppStore } from '../../composables/useAppStore'
 const app = useAppStore()
 const s = app.state
 const pageVisible = ref(true)
+// #ifdef H5
+watch(() => app.session.status, status => {
+  if (status === 'ready' && new URLSearchParams(window.location.search).get('alipay_return') === '1') {
+    app.openMembership()
+  }
+}, { immediate: true })
+// #endif
 onShow(() => { pageVisible.value = true })
 onHide(() => { pageVisible.value = false })
 const hasOverlay = computed(() => Boolean(

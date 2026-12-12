@@ -5,7 +5,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .config import settings
-from .models import MembershipOrder, TryonDiagnostics, TryonJob, TryonMembershipCharge, User
+from .models import MembershipOrder, MembershipSandboxTrade, TryonDiagnostics, TryonJob, TryonMembershipCharge, User
 
 MEMBERSHIP_PRICE_CENTS = 1290
 MEMBERSHIP_DAYS = 30
@@ -27,11 +27,13 @@ def lock_account(db: Session, user_id: int) -> None:
 
 
 def active_order(db: Session, user_id: int, now: datetime, *, lock: bool = False) -> MembershipOrder | None:
-    if not settings.membership_simulation_enabled:
+    sandbox = settings.sandbox_payment_available(user_id)
+    if not sandbox and not settings.membership_simulation_enabled:
         return None
+    sandbox_order = select(MembershipSandboxTrade.order_id).where(MembershipSandboxTrade.order_id == MembershipOrder.id).exists()
     query = (
         select(MembershipOrder)
-        .where(MembershipOrder.user_id == user_id, MembershipOrder.expires_at > now)
+        .where(MembershipOrder.user_id == user_id, MembershipOrder.expires_at > now, sandbox_order if sandbox else ~sandbox_order)
         .order_by(MembershipOrder.expires_at.desc())
         .limit(1)
     )

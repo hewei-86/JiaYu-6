@@ -201,9 +201,9 @@
           <view class="section-heading-copy">
             <text class="section-title">收藏的灵感</text>
           </view>
-          <text class="section-count">{{ favoritePosts.length }} 套</text>
+          <text class="section-count">{{ s.favoriteCursor !== null ? '已加载 ' : '' }}{{ favoritePosts.length }} 套</text>
         </view>
-        <scroll-view v-if="favoritePosts.length" scroll-x class="favorites-scroll" :show-scrollbar="false">
+        <scroll-view v-if="favoritePosts.length" scroll-x class="favorites-scroll" :show-scrollbar="false" @scrolltolower="app.loadFavoritePosts(true)">
           <view class="favorites-row">
             <view
               v-for="post in favoritePosts"
@@ -226,7 +226,10 @@
             </view>
           </view>
         </scroll-view>
-        <view v-else class="empty-favorites" @tap="app.setTab('community')">
+        <view v-if="s.favoriteStatus === 'error'" class="empty-favorites" @tap="app.loadFavoritePosts(s.favoriteCursor !== null)">收藏加载失败，点击重试</view>
+        <view v-else-if="!favoritePosts.length && s.favoriteStatus === 'loading'" class="empty-favorites">正在加载收藏…</view>
+        <view v-else-if="s.favoriteCursor !== null && favoritePosts.length < 3" class="empty-favorites" @tap="app.loadFavoritePosts(true)">查看更多收藏</view>
+        <view v-else-if="!favoritePosts.length" class="empty-favorites" @tap="app.setTab('community')">
           <text>还没有收藏，去社区逛逛</text>
           <text class="empty-arrow">→</text>
         </view>
@@ -309,7 +312,8 @@ watch(() => s.membershipOpen || s.aiTryOnOpen, (open) => {
 
 const savedLooks = computed(() => s.savedLooks)
 const favoritePosts = computed(() =>
-  s.favoritePostIds
+  [...s.favoritePostIds.filter((id) => !/^[1-9]\d*$/.test(id)), ...s.favoritePostCache.map((post) => post.id)]
+    .filter((id) => app.isFavorite(id))
     .map((id) => app.getPost(id))
     .filter((post): post is NonNullable<typeof post> => Boolean(post)),
 )
@@ -352,6 +356,10 @@ function tryonJobLabel(job: AiTryonJob) {
 
 watch([section, () => s.aiTryOnOpen], ([current, tryonOpen]) => {
   if (current === 'tryons' && !tryonOpen) void loadTryonHistory()
+}, { immediate: true })
+
+watch([section, () => s.backendStatus], ([current, status]) => {
+  if (current === 'favorites' && status === 'online') void app.loadFavoritePosts()
 }, { immediate: true })
 
 const filter = ref<'all' | 'draft' | 'published'>('all')

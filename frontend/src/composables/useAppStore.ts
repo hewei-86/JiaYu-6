@@ -62,6 +62,7 @@ import {
   fetchRemoteAssistantThread,
   fetchRemoteAssistantThreads,
   fetchRemoteColors,
+  fetchFavoritePage,
   fetchRemotePost,
   fetchRemotePosts,
   fetchUserProfile,
@@ -80,7 +81,8 @@ import {
   updateRemoteLook,
   updateMyProfile,
 } from '../services/api'
-import { ApiError } from '../services/api'
+import { ApiError, uploadImageData } from '../services/api'
+import { durableDraftImage, isRemoteDraftImage } from '../utils/image'
 import type { RemotePost } from '../services/api'
 
 type BackendStatus = 'idle' | 'connecting' | 'online' | 'offline'
@@ -91,6 +93,8 @@ const CURRENT_USER = reactive<Author>({ id: '', name: '', handle: '', initial: '
 const session = reactive<{ status: 'checking' | 'guest' | 'ready' | 'unavailable' }>({ status: 'checking' })
 let accountStorageKey: string | null = null
 let sessionEpoch = 0
+let chatSelection = 0
+const draftSyncs = new Map<string, Promise<PublishDraft>>()
 let assistantDetailRequest = 0
 let assistantHistoryRequest = 0
 let looksRevision = 0
@@ -104,6 +108,7 @@ interface PersistedState {
   userPosts?: CommunityPost[]
   likedPostIds?: string[]
   favoritePostIds?: string[]
+  favoritePostCache?: CommunityPost[]
   userComments?: Record<string, PostComment[]>
   skinTone?: SkinToneId
   studioHandScale?: Record<Hand, number>
@@ -124,6 +129,9 @@ interface AppState {
   userPosts: CommunityPost[]
   likedPostIds: string[]
   favoritePostIds: string[]
+  favoritePostCache: CommunityPost[]
+  favoriteStatus: AssistantLoadStatus
+  favoriteCursor: number | null
   userComments: Record<string, PostComment[]>
   selectedHand: Hand
   selectedNail: number
@@ -192,6 +200,9 @@ function initialState(): AppState {
     userPosts: [],
     likedPostIds: [],
     favoritePostIds: [],
+    favoritePostCache: [],
+    favoriteStatus: 'idle',
+    favoriteCursor: null,
     userComments: {},
     selectedHand: 'right',
     selectedNail: 2,
@@ -270,14 +281,39 @@ let toastTimer: ReturnType<typeof setTimeout> | null = null
 let remoteBootPromise: Promise<void> | null = null
 
 function remotePostNumber(postId: string): number | null {
-  if (!state.remotePosts.some((post) => post.id === postId)) return null
+  if (![...state.remotePosts, ...state.favoritePostCache].some((post) => post.id === postId)) return null
   const value = Number(postId)
-  return Number.isFinite(value) ? value : null
+  return Number.isSafeInteger(value) && value > 0 ? value : null
 }
 
-function withRemoteLikeFlags(posts: Array<CommunityPost & { liked: boolean; favorited: boolean }>) {
-  state.likedPostIds = posts.filter((post) => post.liked).map((post) => post.id)
-  state.favoritePostIds = posts.filter((post) => post.favorited).map((post) => post.id)
+type ReactionKey = 'likedPostIds' | 'favoritePostIds'
+let reactionRevision = 0
+let favoriteRequest = 0
+let favoriteScanRevision = 0
+const reactionChanges = new Map<string, number>()
+const pendingReactions = new Set<string>()
+
+function canReadReaction(key: ReactionKey, id: string, revision: number) {
+  const request = `${sessionEpoch}/${key}/${id}`
+  return !pendingReactions.has(request) && (reactionChanges.get(request) ?? 0) <= revision
+}
+
+function setReaction(key: ReactionKey, id: string, enabled: boolean) {
+  if (enabled === state[key].includes(id)) return
+  state[key] = enabled ? [id, ...state[key]] : state[key].filter((value) => value !== id)
+}
+
+function mergePostFlags(post: ReturnType<typeof mapRemotePost>, revision: number) {
+  if (canReadReaction('likedPostIds', post.id, revision)) {
+    setReaction('likedPostIds', post.id, post.liked)
+  } else {
+    const cached = state.remotePosts.find((item) => item.id === post.id)
+      ?? state.favoritePostCache.find((item) => item.id === post.id)
+    if (cached) post.likes = cached.likes
+  }
+  if (canReadReaction('favoritePostIds', post.id, revision)) {
+    setReaction('favoritePostIds', post.id, post.favorited)
+  }
 }
 
 export const allPosts = computed<CommunityPost[]>(() => {
@@ -347,6 +383,7 @@ export function useAppStore() {
         if (state.activeThreadId) void openAssistantThread(state.activeThreadId)
         void loadAssistantHistory(restoreLatestAssistant)
 
+        const revision = reactionRevision
         const [colors, posts] = await Promise.allSettled([fetchRemoteColors(), fetchRemotePosts()])
         if (token !== getAuthToken()) return
         if (colors.status === 'fulfilled') {
@@ -354,8 +391,8 @@ export function useAppStore() {
         }
         if (posts.status === 'fulfilled') {
           const mapped = posts.value.map(mapRemotePost)
+          for (const post of mapped) mergePostFlags(post, revision)
           state.remotePosts = mapped
-          withRemoteLikeFlags(mapped)
         }
         void loadConversations()
         void loadSavedLooks()
@@ -402,24 +439,23 @@ export function useAppStore() {
     await openPhoneSession(result.access_token, '注册成功')
   }
 
-  function storePostDetails(post: ReturnType<typeof mapRemotePost>) {
+  function storePostDetails(post: ReturnType<typeof mapRemotePost>, revision: number) {
+    mergePostFlags(post, revision)
     const index = state.remotePosts.findIndex((item) => item.id === post.id)
     if (index >= 0) state.remotePosts.splice(index, 1, post)
     else state.remotePosts.unshift(post)
 
-    if (post.liked && !state.likedPostIds.includes(post.id)) state.likedPostIds = [...state.likedPostIds, post.id]
-    if (!post.liked) state.likedPostIds = state.likedPostIds.filter((id) => id !== post.id)
-    if (post.favorited && !state.favoritePostIds.includes(post.id)) state.favoritePostIds = [...state.favoritePostIds, post.id]
-    if (!post.favorited) state.favoritePostIds = state.favoritePostIds.filter((id) => id !== post.id)
+    if (isFavorite(post.id)) cacheFavorite(post)
   }
 
   async function hydrateRemotePost(postId: string, knownRecommendation = false) {
     const apiId = knownRecommendation && /^[1-9]\d*$/.test(postId) ? Number(postId) : remotePostNumber(postId)
     if (!apiId || state.backendStatus !== 'online') return
     const epoch = sessionEpoch
+    const revision = reactionRevision
     try {
       const raw = await fetchRemotePost(apiId)
-      if (epoch === sessionEpoch) storePostDetails(mapRemotePost(raw))
+      if (epoch === sessionEpoch) storePostDetails(mapRemotePost(raw), revision)
     } catch (error) {
       console.warn('Unable to refresh remote post details.', error)
     }
@@ -460,6 +496,7 @@ export function useAppStore() {
   function getPost(postId: string): CommunityPost | undefined {
     return allPosts.value.find((post) => post.id === postId)
       ?? state.remotePosts.find((post) => post.id === postId)
+      ?? state.favoritePostCache.find((post) => post.id === postId)
   }
 
   function isLiked(postId: string): boolean {
@@ -475,72 +512,102 @@ export function useAppStore() {
     return [...(post?.comments ?? []), ...(state.userComments[postId] ?? [])]
   }
 
-  async function likePost(postId: string) {
+  function cacheFavorite(post: CommunityPost) {
+    state.favoritePostCache = [post, ...state.favoritePostCache.filter((item) => item.id !== post.id)]
+  }
+
+  async function loadFavoritePosts(append = false) {
+    if (state.backendStatus !== 'online') return
+    if (append && (state.favoriteCursor === null || state.favoriteStatus === 'loading')) return
     const epoch = sessionEpoch
-    const wasLiked = isLiked(postId)
-    const apiId = remotePostNumber(postId)
-    if (wasLiked) {
-      state.likedPostIds = state.likedPostIds.filter((id) => id !== postId)
-    } else {
-      state.likedPostIds = [...state.likedPostIds, postId]
+    const request = ++favoriteRequest
+    const revision = reactionRevision
+    if (!append) {
+      state.favoriteCursor = null
+      favoriteScanRevision = revision
     }
-    const remote = state.remotePosts.find((post) => post.id === postId)
-    if (remote) remote.likes = Math.max(0, remote.likes + (wasLiked ? -1 : 1))
-    if (!apiId || state.backendStatus !== 'online') return
+    state.favoriteStatus = 'loading'
     try {
-      const result = await toggleRemoteLike(apiId)
-      if (remote) remote.likes = Math.max(0, result.like_count - (result.liked ? 1 : 0))
-      if (result.liked) {
-        if (!state.likedPostIds.includes(postId)) state.likedPostIds = [...state.likedPostIds, postId]
-      } else {
-        state.likedPostIds = state.likedPostIds.filter((id) => id !== postId)
+      const page = await fetchFavoritePage(state.favoriteCursor)
+      if (epoch !== sessionEpoch || request !== favoriteRequest) return
+      const previous = append ? state.favoritePostCache : state.favoritePostCache.filter(
+        (post) => !canReadReaction('favoritePostIds', post.id, revision) && isFavorite(post.id),
+      )
+      const posts = new Map(previous.map((post) => [post.id, post]))
+      for (const raw of page.posts) {
+        const post = mapRemotePost(raw)
+        mergePostFlags(post, revision)
+        if (isFavorite(post.id)) posts.set(post.id, post)
       }
-    } catch (error) {
-      if (epoch !== sessionEpoch) return
-      console.warn('Remote like failed, reverting.', error)
-      if (wasLiked) {
-        if (!state.likedPostIds.includes(postId)) state.likedPostIds = [...state.likedPostIds, postId]
-      } else {
-        state.likedPostIds = state.likedPostIds.filter((id) => id !== postId)
+      state.favoritePostCache = [...posts.values()]
+      state.favoriteCursor = page.next_cursor
+      if (page.next_cursor === null) {
+        state.favoritePostIds = state.favoritePostIds.filter((id) =>
+          !/^[1-9]\d*$/.test(id) || posts.has(id) || !canReadReaction('favoritePostIds', id, favoriteScanRevision),
+        )
       }
-      if (remote) remote.likes = Math.max(0, remote.likes + (wasLiked ? 1 : -1))
-      showToast('同步失败，请稍后重试')
+      state.favoriteStatus = 'ready'
+    } catch {
+      if (epoch === sessionEpoch && request === favoriteRequest) state.favoriteStatus = 'error'
     }
   }
 
-  async function favoritePost(postId: string) {
+  async function changeReaction(postId: string, key: ReactionKey) {
     const epoch = sessionEpoch
-    const wasFavorite = isFavorite(postId)
-    if (wasFavorite) {
-      state.favoritePostIds = state.favoritePostIds.filter((id) => id !== postId)
-      showToast('已取消收藏')
-    } else {
-      state.favoritePostIds = [...state.favoritePostIds, postId]
-      showToast('已收藏这套灵感')
-    }
+    const request = `${epoch}/${key}/${postId}`
+    if (pendingReactions.has(request)) return
+    const enabled = !state[key].includes(postId)
     const apiId = remotePostNumber(postId)
-    if (!apiId || state.backendStatus !== 'online') return
-    try {
-      const result = await toggleRemoteFavorite(apiId)
-      if (result.favorited) {
-        if (!state.favoritePostIds.includes(postId)) {
-          state.favoritePostIds = [...state.favoritePostIds, postId]
-        }
-      } else {
-        state.favoritePostIds = state.favoritePostIds.filter((id) => id !== postId)
-      }
-    } catch (error) {
-      if (epoch !== sessionEpoch) return
-      console.warn('Remote favorite failed, reverting.', error)
-      if (wasFavorite) {
-        if (!state.favoritePostIds.includes(postId)) {
-          state.favoritePostIds = [...state.favoritePostIds, postId]
-        }
-      } else {
-        state.favoritePostIds = state.favoritePostIds.filter((id) => id !== postId)
-      }
+    const post = getPost(postId)
+    if (apiId && state.backendStatus !== 'online') {
       showToast('同步失败，请稍后重试')
+      return
     }
+    setReaction(key, postId, enabled)
+    if (key === 'favoritePostIds' && enabled && apiId && post) cacheFavorite(post)
+    if (apiId) {
+      pendingReactions.add(request)
+      reactionChanges.set(request, ++reactionRevision)
+      try {
+        if (key === 'likedPostIds') {
+          const result = await toggleRemoteLike(apiId, enabled)
+          if (epoch !== sessionEpoch) return
+          setReaction(key, postId, result.liked)
+          const base = Math.max(0, result.like_count - Number(result.liked))
+          for (const item of [...state.remotePosts, ...state.favoritePostCache]) {
+            if (item.id === postId) item.likes = base
+          }
+        } else {
+          const result = await toggleRemoteFavorite(apiId, enabled)
+          if (epoch !== sessionEpoch) return
+          setReaction(key, postId, result.favorited)
+        }
+      } catch {
+        if (epoch !== sessionEpoch) return
+        setReaction(key, postId, !enabled)
+        if (key === 'favoritePostIds') {
+          if (!enabled && post) cacheFavorite(post)
+          if (enabled) state.favoritePostCache = state.favoritePostCache.filter((item) => item.id !== postId)
+        }
+        showToast('同步失败，请稍后重试')
+        return
+      } finally {
+        pendingReactions.delete(request)
+        if (epoch === sessionEpoch) reactionChanges.set(request, ++reactionRevision)
+      }
+    }
+    if (key === 'favoritePostIds') {
+      if (!enabled) state.favoritePostCache = state.favoritePostCache.filter((item) => item.id !== postId)
+      showToast(enabled ? '已收藏这套灵感' : '已取消收藏')
+    }
+  }
+
+  function likePost(postId: string) {
+    return changeReaction(postId, 'likedPostIds')
+  }
+
+  function favoritePost(postId: string) {
+    return changeReaction(postId, 'favoritePostIds')
   }
 
   async function commentPost(postId: string, text: string) {
@@ -810,11 +877,12 @@ export function useAppStore() {
       openPost(id)
       return
     }
+    const revision = reactionRevision
     try {
       const raw = await fetchRemotePost(apiId)
       if (epoch !== sessionEpoch || tab !== state.activeTab) return
       const post = mapRemotePost(raw)
-      storePostDetails(post)
+      storePostDetails(post, revision)
       state.postDetailId = post.id
     } catch (error) {
       if (epoch !== sessionEpoch || tab !== state.activeTab) return
@@ -1194,7 +1262,9 @@ export function useAppStore() {
       try {
         const { drafts } = await fetchPostDrafts()
         const pending = state.publishDrafts.filter((item) => item.pendingSync)
-        state.publishDrafts = [...pending, ...drafts]
+        if (epoch !== sessionEpoch) return
+        const pendingIds = new Set(pending.map(item => item.remoteId))
+        state.publishDrafts = [...pending, ...drafts.filter(item => !pendingIds.has(item.remoteId))]
         state.publishDraftsLoaded = true
         void flushPendingDrafts()
         return
@@ -1211,23 +1281,51 @@ export function useAppStore() {
     const pending = state.publishDrafts.filter((item) => item.pendingSync)
     for (const draft of pending) {
       try {
-        const lookRemoteId = await ensureRemoteLookId(draft.lookId)
-        if (epoch !== sessionEpoch) return
-        const result = await createRemoteDraft({
-          title: draft.title,
-          caption: draft.caption,
-          tags: draft.tags,
-          images: draft.images,
-          look_id: lookRemoteId ?? draft.lookRemoteId,
-          ai_job_id: draft.aiJobId,
-          source: draft.source,
-        })
-        putDraft(result.draft, draft.id)
+        if (epoch !== sessionEpoch || !state.publishDrafts.includes(draft)) continue
+        const saved = await writeDraft(draft)
+        if (epoch === sessionEpoch && state.publishDrafts.includes(draft)) putDraft(saved, draft.id)
       } catch (error) {
         if (epoch !== sessionEpoch) return
         console.warn('Unable to sync local draft.', error)
       }
     }
+  }
+
+  function writeDraft(draft: PublishDraft): Promise<PublishDraft> {
+    const epoch = sessionEpoch
+    const key = epoch + ':' + draft.id
+    const checkSession = () => {
+      if (sessionEpoch !== epoch) throw new ApiError('登录状态已变更', 401)
+    }
+    const write = async () => {
+      checkSession()
+      const lookId = await ensureRemoteLookId(draft.lookId)
+      const images: string[] = []
+      for (const source of draft.images) {
+        if (isRemoteDraftImage(source)) images.push(source)
+        else {
+          const data = await durableDraftImage(source)
+          checkSession()
+          images.push(await uploadImageData(data))
+        }
+      }
+      checkSession()
+      const payload = {
+        title: draft.title, caption: draft.caption, tags: draft.tags, images,
+        look_id: lookId ?? draft.lookRemoteId, ai_job_id: draft.aiJobId, source: draft.source,
+      }
+      if (draft.remoteId) return updateRemoteDraft(draft.remoteId, payload)
+      const result = await createRemoteDraft({ ...payload, client_key: draft.id })
+      checkSession()
+      if (!result.created && result.draft.remoteId) return updateRemoteDraft(result.draft.remoteId, payload)
+      return result.draft
+    }
+    const previous = draftSyncs.get(key)
+    const request = (previous ? previous.then(write, write) : write()).finally(() => {
+      if (draftSyncs.get(key) === request) draftSyncs.delete(key)
+    })
+    draftSyncs.set(key, request)
+    return request
   }
 
   async function savePublishDraft(
@@ -1246,8 +1344,9 @@ export function useAppStore() {
     const epoch = sessionEpoch
     const existing = draftId ? state.publishDrafts.find((item) => item.id === draftId) : undefined
     const draft: PublishDraft = {
-      id: existing?.id ?? `local-${Date.now()}`,
+      id: existing?.id ?? `local-${Date.now()}-${Math.random().toString(36).slice(2)}`,
       remoteId: existing?.remoteId,
+      publishKey: existing?.publishKey,
       title: payload.title.trim(),
       caption: payload.caption.trim(),
       tags: payload.tags.slice(0, 8),
@@ -1261,20 +1360,8 @@ export function useAppStore() {
 
     if (state.backendStatus === 'online' && !options?.forceLocal) {
       try {
-        const lookRemoteId = await ensureRemoteLookId(draft.lookId)
+        const saved = await writeDraft(draft)
         if (epoch !== sessionEpoch) throw new ApiError('登录状态已变更', 401)
-        const remotePayload = {
-          title: draft.title,
-          caption: draft.caption,
-          tags: draft.tags,
-          images: draft.images,
-          look_id: lookRemoteId ?? existing?.lookRemoteId,
-          ai_job_id: draft.aiJobId,
-          source: draft.source,
-        }
-        const saved = existing?.remoteId
-          ? await updateRemoteDraft(existing.remoteId, remotePayload)
-          : (await createRemoteDraft(remotePayload)).draft
         putDraft(saved, existing?.id)
         return saved
       } catch (error) {
@@ -1285,6 +1372,7 @@ export function useAppStore() {
 
     const local: PublishDraft = { ...draft, pendingSync: true }
     putDraft(local, existing?.id)
+    if (!persistState()) throw new Error('本机空间不足，草稿未能持久保存')
     return local
   }
 
@@ -1303,19 +1391,30 @@ export function useAppStore() {
     if (!silent) showToast('草稿已删除')
   }
 
-  async function publishDraft(draftId: string) {
+  async function publishDraft(
+    draftId: string,
+    changes?: { title: string; caption: string; tags: string[]; images: string[]; lookId?: string | null },
+  ) {
     const epoch = sessionEpoch
     const draft = state.publishDrafts.find((item) => item.id === draftId)
     if (!draft) return
+    if (draft.pendingSync) {
+      showToast('草稿尚未同步，联网保存成功后即可发布')
+      return
+    }
     if (state.backendStatus === 'online' && draft.remoteId) {
       try {
-        const raw = await publishRemoteDraft(draft.remoteId)
+        const editedLook = changes ? await ensureRemoteLookId(changes.lookId ?? undefined) : undefined
+        if (epoch !== sessionEpoch) return
+        const payload = changes ? { title: changes.title, caption: changes.caption, tags: changes.tags,
+          images: changes.images, look_id: editedLook ?? draft.lookRemoteId } : undefined
+        const raw = await publishRemoteDraft(draft.remoteId, draft.aiJobId, draft.publishKey, payload)
+        if (epoch !== sessionEpoch) return
         const mapped = mapRemotePost(raw)
-        state.remotePosts = [mapped, ...state.remotePosts]
-        const linkedLook = draft.lookId
-          ? state.savedLooks.find((item) => item.id === draft.lookId)
-          : null
-        if (linkedLook) markLookPublished(linkedLook, mapped.id, draft.images, raw.look.id)
+        state.remotePosts = [mapped, ...state.remotePosts.filter(item => item.id !== mapped.id)]
+        const lookId = changes?.lookId ?? draft.lookId
+        const linkedLook = state.savedLooks.find((item) => item.id === lookId)
+        if (linkedLook) markLookPublished(linkedLook, mapped.id, changes?.images ?? draft.images, raw.look.id)
         state.publishDrafts = state.publishDrafts.filter((item) => item.id !== draftId)
         state.publishOpen = false
         state.publishTargetId = null
@@ -1467,21 +1566,25 @@ export function useAppStore() {
 
   async function openChat(peerId: number) {
     const epoch = sessionEpoch
+    const selection = ++chatSelection
     if (state.backendStatus !== 'online') {
       showToast('消息功能需要连接云端后使用')
       return
     }
     try {
       const conversation = await createConversation(peerId)
+      if (epoch !== sessionEpoch || selection !== chatSelection) return
       state.activeConversationId = conversation.id
       state.chatPeer = conversation.peer
       state.chatMessages = []
       state.chatOpen = true
-      await loadMessages(conversation.id, 0)
-      if (epoch !== sessionEpoch) return
-      await markChatRead(conversation.id)
+      const throughId = await loadMessages(conversation.id, 0)
+      if (epoch !== sessionEpoch || selection !== chatSelection || state.activeConversationId !== conversation.id) return
+      if (throughId) await markChatRead(conversation.id, throughId)
     } catch (error) {
       if (epoch !== sessionEpoch) return
+      if (selection !== chatSelection) return
+      state.chatLoading = false
       console.warn('Unable to open conversation.', error)
       showToast('会话打开失败')
     }
@@ -1489,33 +1592,36 @@ export function useAppStore() {
 
   async function loadMessages(conversationId: number, afterId = 0) {
     const epoch = sessionEpoch
+    const selection = chatSelection
+    const isCurrent = () => epoch === sessionEpoch && selection === chatSelection && state.activeConversationId === conversationId
     state.chatLoading = true
     try {
       const result = await fetchConversationMessages(conversationId, afterId)
-      if (afterId) {
-        const existing = new Set(state.chatMessages.map((item) => item.id))
-        const fresh = result.messages.filter((item) => !existing.has(item.id))
-        if (fresh.length) state.chatMessages = [...state.chatMessages, ...fresh]
-      } else {
-        state.chatMessages = result.messages
-      }
+      if (!isCurrent()) return
+      const messages = new Map(state.chatMessages.map(item => [item.id, item]))
+      for (const item of result.messages) messages.set(item.id, item)
+      state.chatMessages = [...messages.values()].sort((a, b) => a.id - b.id)
       if (result.conversation.peer) state.chatPeer = result.conversation.peer
+      return result.messages[result.messages.length - 1]?.id
     } catch (error) {
       if (epoch !== sessionEpoch) return
       console.warn('Unable to load messages.', error)
     } finally {
-      if (epoch === sessionEpoch) state.chatLoading = false
+      if (isCurrent()) state.chatLoading = false
     }
   }
 
-  async function markChatRead(conversationId: number) {
+  async function markChatRead(conversationId: number, throughId: number) {
     const epoch = sessionEpoch
+    const selection = chatSelection
+    if (state.activeConversationId !== conversationId) return
     try {
-      await markConversationRead(conversationId)
+      const remaining = await markConversationRead(conversationId, throughId)
+      if (epoch !== sessionEpoch || selection !== chatSelection) return
       const item = state.conversations.find((conversation) => conversation.id === conversationId)
       if (item) {
-        state.conversationsUnread = Math.max(0, state.conversationsUnread - item.unreadCount)
-        item.unreadCount = 0
+        state.conversationsUnread = Math.max(0, state.conversationsUnread - item.unreadCount + remaining)
+        item.unreadCount = remaining
       }
     } catch (error) {
       if (epoch !== sessionEpoch) return
@@ -1531,7 +1637,10 @@ export function useAppStore() {
     if ((payload.kind ?? 'text') === 'text' && !content) return
     try {
       const message = await sendChatMessage(conversationId, { ...payload, content })
-      state.chatMessages = [...state.chatMessages, message]
+      if (epoch !== sessionEpoch) return
+      if (state.activeConversationId === conversationId && !state.chatMessages.some(item => item.id === message.id)) {
+        state.chatMessages = [...state.chatMessages, message].sort((a, b) => a.id - b.id)
+      }
       const summary = message.kind === 'post' && message.post ? `[作品] ${message.post.title}` : content
       const item = state.conversations.find((conversation) => conversation.id === conversationId)
       if (item) {
@@ -1546,6 +1655,8 @@ export function useAppStore() {
   }
 
   function closeChat() {
+    chatSelection++
+    state.chatLoading = false
     state.chatOpen = false
     state.activeConversationId = null
     state.chatPeer = null
@@ -1554,13 +1665,15 @@ export function useAppStore() {
   }
 
   function pollChat() {
-    if (!state.chatOpen || !state.activeConversationId) return
+    if (!state.chatOpen || state.chatLoading || !state.activeConversationId) return
     const epoch = sessionEpoch
     const conversationId = state.activeConversationId
     const lastId = state.chatMessages[state.chatMessages.length - 1]?.id ?? 0
     void (async () => {
-      await loadMessages(conversationId, lastId)
-      if (lastId && epoch === sessionEpoch && state.activeConversationId === conversationId) await markChatRead(conversationId)
+      const throughId = await loadMessages(conversationId, lastId)
+      if (throughId && epoch === sessionEpoch && state.activeConversationId === conversationId) {
+        await markChatRead(conversationId, throughId)
+      }
     })()
   }
 
@@ -1828,6 +1941,7 @@ export function useAppStore() {
     getComments,
     likePost,
     favoritePost,
+    loadFavoritePosts,
     commentPost,
     selectNail,
     applyPolish,
@@ -1900,6 +2014,7 @@ function logout() {
   if (saveTimer) clearTimeout(saveTimer)
   if (toastTimer) clearTimeout(toastTimer)
   sessionEpoch += 1
+  reactionChanges.clear()
   accountStorageKey = null
   remoteBootPromise = null
   clearAuthToken()
@@ -1911,7 +2026,7 @@ function logout() {
 onSessionExpired(logout)
 
 function persistState() {
-  if (!accountStorageKey) return
+  if (!accountStorageKey) return false
   try {
     const payload: PersistedState = {
       currentLook: state.currentLook,
@@ -1919,6 +2034,7 @@ function persistState() {
       userPosts: state.userPosts,
       likedPostIds: state.likedPostIds,
       favoritePostIds: state.favoritePostIds,
+      favoritePostCache: state.favoritePostCache.slice(0, 50),
       userComments: state.userComments,
       skinTone: state.skinTone,
       studioHandScale: state.studioHandScale,
@@ -1931,8 +2047,10 @@ function persistState() {
       publishDrafts: state.publishDrafts,
     }
     uni.setStorageSync(accountStorageKey, JSON.stringify(payload))
+    return true
   } catch (error) {
     console.warn('Failed to persist local state', error)
+    return false
   }
 }
 
@@ -1944,6 +2062,7 @@ watch(
     state.userPosts,
     state.likedPostIds,
     state.favoritePostIds,
+    state.favoritePostCache,
     state.userComments,
     state.skinTone,
     state.studioHandScale,

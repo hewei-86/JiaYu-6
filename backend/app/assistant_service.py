@@ -6,11 +6,13 @@ import re
 from datetime import datetime
 
 import httpx
+from fastapi import HTTPException
 from langchain.tools import tool
-from sqlalchemy.orm import Session
+from sqlalchemy import String, case, cast, func, or_, update
+from sqlalchemy.orm import Session, load_only
 
 from .config import settings
-from .community_index import public_works, semantic_ranks
+from .community_index import current_points, document, nail_finishes, public_works, semantic_points, semantic_ranks
 from .models import AssistantMessage, AssistantThread, Look, Post
 from .schemas import AssistantMessageRequest
 from .serializers import iso
@@ -36,11 +38,32 @@ EXPLANATION = re.compile(r"区别|是什么|原理|怎么做|教程|怎么卸|�
 NO_CARDS = re.compile(r"只(?:用文字|给建议|要文字|回答问题)|(?:不要|不用|别)(?:发|给|推荐|显示|放)?(?:推荐)?(?:卡片|图片|图)")
 SHOW_REFERENCE = re.compile(r"试戴|打开|再看|链接")
 GENERIC_WORDS = re.compile(r"换一批|换几套|换别的|再换|还有别的|还有其他|帮我|给我|想看|看看|推荐|款式|美甲|甲片|什么|好看|最近|流行|[请找挑选几一款套个有吗吧看些点？?！!。\s]")
+LOOKUP_PREFIX = re.compile(r"^(?:请)?(?:能不能|能否)?(?:帮我|给我)?(?:找一下|找|搜一下|搜索|搜|打开|看一下|看看|想看|看)")
+MY_POST_PREFIX = re.compile(r"^我(?:自己|之前|刚才|刚刚)?(?:发布|发过|发|上传)的")
+TITLE_QUOTE = re.compile(r'(?:《([^》]+)》|“([^”]+)”|"([^"]+)")')
+OWN_POST_LABEL = re.compile(r"^(?:最新的?|最近的?)?(?:社区)?(?:帖子|作品|美甲|美甲帖子)?$")
+
+
+def _lookup_text(query: str) -> tuple[str, bool, bool]:
+    content = query.strip().rstrip("？?！!。")
+    content, lookup = LOOKUP_PREFIX.subn("", content, count=1)
+    content, own = MY_POST_PREFIX.subn("", content.strip(), count=1) if lookup else (content, 0)
+    if lookup and not own and content.startswith(("我的帖子", "我的作品", "我的社区帖子")):
+        content, own = content[2:], 1
+    content = content.strip()
+    if lookup:
+        content = re.sub(r"^(?:这(?:条|篇)?)?(?:帖子|作品|标题[是为]?)[:：\s]*(?=[《“\"])", "", content)
+    quoted = TITLE_QUOTE.fullmatch(content) if lookup or content.startswith("《") else None
+    title = next(group for group in quoted.groups() if group is not None) if quoted else content
+    return " ".join(title.split()).casefold(), bool(own), bool(quoted)
 
 
 def recommendation_intent(query: str, has_recent_cards: bool) -> str:
     if NO_CARDS.search(query):
         return "text"
+    _, own, quoted = _lookup_text(query)
+    if own or quoted:
+        return "recommend"
     if CARD_POSITION.search(query):
         return "recommend" if ALTERNATIVE.search(query) or SHOW_REFERENCE.search(query) else "reference"
     if has_recent_cards and REFINEMENT.search(query):
@@ -81,14 +104,23 @@ FINISH_LABEL = {
 }
 
 
+TAG_SCORES = {
+    "commute": (("通勤", "法式", "极简"), 5),
+    "wedding": (("婚礼", "约会", "珍珠", "法式"), 4),
+    "autumn": (("秋冬", "焦糖", "酒红", "暗黑"), 4),
+    "cool": (("镜面", "冷调", "Y2K"), 4),
+    "green": (("森系", "磨砂"), 5),
+    "red": (("酒红", "显白"), 5),
+}
+
+
 def _matches(text: str, key: str) -> bool:
     return any(word in text for word in KEYWORDS.get(key, ()))
 
 
 def _post_score(post: Post, look: Look, query: str) -> int:
     haystack = f"{post.title} {post.caption} {' '.join(post.tags or [])} {look.name} {look.subtitle}"
-    nails = (look.nails or {}).get("left", []) + (look.nails or {}).get("right", [])
-    finishes = [nail.get("finish") for nail in nails]
+    finishes = nail_finishes(look.nails)
     score = 0
     if _matches(query, "fair"):
         if any(word in haystack for word in ("显白", "焦糖", "酒红", "裸", "奶咖")):
@@ -97,18 +129,9 @@ def _post_score(post: Post, look: Look, query: str) -> int:
         score += 4
     if _matches(query, "long") and (look.shape in ("almond", "coffin") or "显手长" in haystack):
         score += 4
-    if _matches(query, "commute") and any(tag in (post.tags or []) for tag in ("通勤", "法式", "极简")):
-        score += 5
-    if _matches(query, "wedding") and any(tag in (post.tags or []) for tag in ("婚礼", "约会", "珍珠", "法式")):
-        score += 4
-    if _matches(query, "autumn") and any(tag in (post.tags or []) for tag in ("秋冬", "焦糖", "酒红", "暗黑")):
-        score += 4
-    if _matches(query, "cool") and any(tag in (post.tags or []) for tag in ("镜面", "冷调", "Y2K")):
-        score += 4
-    if _matches(query, "green") and any(tag in (post.tags or []) for tag in ("森系", "磨砂")):
-        score += 5
-    if _matches(query, "red") and any(tag in (post.tags or []) for tag in ("酒红", "显白")):
-        score += 5
+    for preference, (tags, weight) in TAG_SCORES.items():
+        if _matches(query, preference) and any(tag in (post.tags or []) for tag in tags):
+            score += weight
     if _matches(query, "cat") and "cat" in finishes:
         score += 5
     if _matches(query, "french") and "french" in finishes:
@@ -127,6 +150,9 @@ def _post_score(post: Post, look: Look, query: str) -> int:
 
 
 def _reason(post: Post, query: str) -> str:
+    title, _, _ = _lookup_text(query)
+    if " ".join(post.title.split()).casefold() == title:
+        return "与搜索的帖子标题一致。"
     tags = [tag for tag in (post.tags or []) if any(word in query for word in tag)]
     if tags:
         return f"{tags[0]}感刚好，和你的描述很接近。"
@@ -137,8 +163,28 @@ def _reason(post: Post, query: str) -> str:
     return f"{'、'.join((post.tags or [])[:2]) or '社区高人气'}，很容易戴出自己的感觉。"
 
 
-def choose_works(rows, history, query):
+def _preferences(history, query):
+    earlier = []
+    if CARD_POSITION.search(query) or REFINEMENT.search(query):
+        for message in reversed(history[-10:]):
+            if message.role == "user" and recommendation_intent(message.content, True) == "recommend":
+                earlier.append(message.content)
+                if not REFINEMENT.search(message.content) and not CARD_POSITION.search(message.content):
+                    break
+    return " ".join([*reversed(earlier), query])
+
+
+def choose_works(rows, history, query, points=None):
     """Resolve references against the displayed order, using only currently public rows."""
+    title, own, quoted = _lookup_text(query)
+    exact = [(post, look, 0) for post, look in rows if " ".join(post.title.split()).casefold() == title]
+    if exact:
+        return sorted(exact, key=lambda row: row[0].id, reverse=True)[:3]
+    if quoted:
+        return []
+    if own and OWN_POST_LABEL.fullmatch(title):
+        return [(post, look, 0) for post, look in sorted(rows, key=lambda row: row[0].id, reverse=True)[:3]]
+
     catalog = {post.id: (post, look) for post, look in rows}
     previous = {card.get("post_id") for message in history for card in (message.cards or [])}
     last_cards = next((m.cards for m in reversed(history) if m.role == "assistant" and m.cards), [])
@@ -164,7 +210,7 @@ def choose_works(rows, history, query):
                 if not any(word in f"{post.title} {post.tags} {look.nails}"
                            for word in ("glitter", "亮片", "碎钻"))
             ]
-        semantic = semantic_ranks(preferences, candidates)
+        semantic = semantic_ranks(preferences, candidates, points)
         generic = not GENERIC_WORDS.sub("", preferences)
 
         ranked = []
@@ -188,15 +234,7 @@ def choose_works(rows, history, query):
         if not ids or not ALTERNATIVE.search(query):
             return [(*catalog[i], 0) for i in ids]
         anchor = ids[0]
-    followup = ordinal or REFINEMENT.search(query)
-    earlier = []
-    if followup:
-        for message in reversed(history[-10:]):
-            if message.role == "user" and recommendation_intent(message.content, True) == "recommend":
-                earlier.append(message.content)
-                if not REFINEMENT.search(message.content) and not CARD_POSITION.search(message.content):
-                    break
-    ids = search_works.invoke({"preferences": " ".join([*reversed(earlier), query]), "similar_to": anchor})
+    ids = search_works.invoke({"preferences": _preferences(history, query), "similar_to": anchor})
     return [(*catalog[i], 0) for i in ids]
 
 
@@ -222,10 +260,7 @@ def _qwen_reply(
 
     works = [
         {"name": look.name, "shape": look.shape, "tags": post.tags or [], "finishes": sorted({
-            FINISH_LABEL[nail.get("finish")]
-            for hand in ("left", "right")
-            for nail in (look.nails or {}).get(hand, [])
-            if nail.get("finish") in FINISH_LABEL
+            FINISH_LABEL[key] for key in nail_finishes(look.nails) if key in FINISH_LABEL
         })}
         for post, look, _score in chosen
     ]
@@ -294,52 +329,103 @@ def _fallback_reply(query: str, intent: str, chosen: list[tuple[Post, Look, int]
         names = "、".join(look.name for _, look, _ in chosen)
         return f"{advice}可以看看社区里的「{names}」。"
     if intent == "recommend":
+        _, own, quoted = _lookup_text(query)
+        if own or quoted:
+            return "暂时没找到这条公开帖子，可以检查帖子标题和可见范围。"
         return f"{advice}暂时没找到符合条件的社区作品，可以放宽一个筛选条件再试。"
     return advice or "我暂时没能给出具体解答。你可以补充想了解的美甲材质、甲型或配色，再试一次。"
 
 
+HISTORY_LIMIT = 30
+CATALOG_LIMIT = 100
+
+
+def _candidates(db, user_id, history, query, intent):
+    title, own, quoted = _lookup_text(query)
+    catalog = public_works(db).options(
+        load_only(Post.id, Post.title, Post.caption, Post.tags, Post.like_count),
+        load_only(Look.id, Look.name, Look.subtitle, Look.shape, Look.nails),
+    )
+    if own:
+        catalog = catalog.filter(Post.user_id == user_id)
+    last_cards = next((m.cards for m in reversed(history) if m.role == "assistant" and m.cards), [])
+    reference_ids = [card["post_id"] for card in last_cards[:3]]
+    if intent == "reference":
+        return catalog.filter(Post.id.in_(reference_ids)).limit(3).all(), {}
+
+    # Allow flexible whitespace while keeping wildcard characters in titles literal.
+    words = [word.replace("/", "//").replace("%", "/%").replace("_", "/_") for word in title.split()]
+    matches = catalog.filter(func.trim(Post.title).ilike("%".join(words), escape="/")).order_by(
+        Post.id.desc()).limit(CATALOG_LIMIT).all()
+    exact = [row for row in matches if " ".join(row[0].title.split()).casefold() == title]
+    if exact or quoted:
+        return exact[:3], {}
+    if own and OWN_POST_LABEL.fullmatch(title):
+        return catalog.order_by(Post.id.desc()).limit(3).all(), {}
+
+    preferences = _preferences(history, query)
+    db.close()
+    hits = semantic_points(preferences) if not (CARD_POSITION.search(query) and not ALTERNATIVE.search(query)) else []
+    points = current_points(db, hits)
+    rows = catalog.filter(Post.id.in_([*reference_ids, *(key for key, _, _ in points)])).all()
+    terms = {term for key, (tags, _) in TAG_SCORES.items() if _matches(preferences, key) for term in tags}
+    if _matches(preferences, "fair"):
+        terms.update(("显白", "焦糖", "酒红", "裸", "奶咖"))
+    criteria = []
+    for term in sorted(terms):
+        criteria.extend(column.contains(term) for column in (Post.title, Post.caption, Look.name, Look.subtitle))
+        # SQLite's default JSON serializer escapes non-ASCII strings.
+        criteria.extend(cast(Post.tags, String).contains(encoded, autoescape=True)
+                        for encoded in {term, json.dumps(term, ensure_ascii=True)[1:-1]})
+    for finish in ("cat", "french", "matte", "chrome"):
+        if _matches(preferences, finish):
+            criteria.append(cast(Look.nails, String).contains(f'"{finish}"'))
+    if criteria:
+        rows += catalog.filter(or_(*criteria)).order_by(Post.like_count.desc(), Post.id.desc()).limit(CATALOG_LIMIT).all()
+    recent = catalog.order_by(Post.id.desc()).limit(CATALOG_LIMIT).all()
+    popular = catalog.order_by(Post.like_count.desc(), Post.id.desc()).limit(CATALOG_LIMIT).all()
+    return list({post.id: (post, look) for post, look in [*rows, *recent, *popular]}.values()), points
+
+
 def create_reply(db: Session, thread: AssistantThread, body: AssistantMessageRequest) -> dict:
     query = body.content.strip()
-    history = (
-        db.query(AssistantMessage)
-        .filter(AssistantMessage.thread_id == thread.id)
-        .order_by(AssistantMessage.id)
-        .all()
-    )
-    if thread.title == "新的对话" and not any(message.role == "user" for message in history):
-        thread.title = query[:18]
-    thread.updated_at = datetime.utcnow()
-    user_message = AssistantMessage(thread_id=thread.id, role="user", content=query)
-    db.add(user_message)
-
+    thread_id, user_id = thread.id, thread.user_id
+    history = db.query(AssistantMessage).filter(AssistantMessage.thread_id == thread_id).order_by(
+        AssistantMessage.id.desc()).limit(HISTORY_LIMIT).all()[::-1]
     last_assistant = next((message for message in reversed(history) if message.role == "assistant"), None)
     intent = recommendation_intent(query, bool(last_assistant and last_assistant.cards))
-    chosen = []
-    if intent == "recommend":
-        chosen = choose_works(public_works(db).all(), history, query)
-    elif intent == "reference":
-        last_cards = next((message.cards for message in reversed(history)
-                           if message.role == "assistant" and message.cards), [])
-        if last_cards:
-            rows = public_works(db).filter(Post.id.in_([card["post_id"] for card in last_cards])).all()
-            chosen = choose_works(rows, history, query)
+    rows, points = _candidates(db, user_id, history, query, intent) if intent != "text" else ([], {})
+    db.close()  # Keep the loaded rows as snapshots and release the connection during generation.
+    chosen = choose_works(rows, history, query, points) if rows else []
+    content = _qwen_reply(query, history, chosen) or _fallback_reply(query, intent, chosen)
 
-    cards = [
-        {"post_id": post.id, "reason": _reason(post, query)}
-        for post, _look, _score in chosen
-    ] if intent == "recommend" else []
-    assistant = AssistantMessage(
-        thread_id=thread.id,
-        role="assistant",
-        content=_qwen_reply(query, history, chosen) or _fallback_reply(query, intent, chosen),
-        cards=cards,
-        sources=[card["post_id"] for card in cards],
-    )
-    db.add(assistant)
-    db.commit()
-    db.refresh(user_message)
-    db.refresh(assistant)
-    return {
+    active = db.execute(update(AssistantThread).where(
+        AssistantThread.id == thread_id, AssistantThread.user_id == user_id, AssistantThread.status == "active",
+    ).values(updated_at=datetime.utcnow(), title=case(
+        (AssistantThread.title == "新的对话", query[:18]), else_=AssistantThread.title)))
+    if not active.rowcount:
+        db.rollback()
+        raise HTTPException(404, "对话不存在")
+    if chosen:
+        fresh = {post.id: (post, look) for post, look in public_works(db).filter(
+            Post.id.in_([post.id for post, _, _ in chosen])).all()}
+        valid = [(*fresh[post.id], score) for post, look, score in chosen
+                 if post.id in fresh and document(post, look) == document(*fresh[post.id])]
+        if len(valid) != len(chosen):
+            content = _fallback_reply(query, intent, valid)
+        chosen = valid
+
+    cards = [{"post_id": post.id, "reason": _reason(post, query)} for post, _, _ in chosen
+             if intent == "recommend"]
+    user_message = AssistantMessage(thread_id=thread_id, role="user", content=query)
+    assistant = AssistantMessage(thread_id=thread_id, role="assistant", content=content,
+                                 cards=cards, sources=[card["post_id"] for card in cards])
+    db.add_all([user_message, assistant])
+    db.flush()
+    result = {
+        "title": db.query(AssistantThread.title).filter_by(id=thread_id).scalar(),
         "user_message": _message_public(user_message),
         "assistant_message": _message_public(assistant),
     }
+    db.commit()
+    return result

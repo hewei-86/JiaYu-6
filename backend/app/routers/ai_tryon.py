@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import mimetypes
 import uuid
 from datetime import datetime
@@ -25,7 +27,7 @@ from ..config import settings
 from ..db import get_db
 from ..deps import get_current_user
 from ..membership_service import charge_tryon_quota, lock_account, remaining_tryons
-from ..models import Look, Post, PostDraft, TryonFeedback, TryonJob, TryonRequestKey, User
+from ..models import Look, Post, PostDraft, TryonFeedback, TryonJob, TryonPublication, TryonRequestKey, User
 from ..schemas import AiTryonCreateRequest, AiTryonPublishRequest, TryonDraftRequest
 from ..serializers import iso, look_public, post_public
 from ..tryon_design import render_design_reference
@@ -287,6 +289,20 @@ def publish_ai_tryon_result(
     job = _owned_job(db, current, job_id)
     if job.status != "succeeded" or not job.result_asset_url:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="结果尚未生成完成")
+    if payload.request_key:
+        key = "key:" + payload.request_key
+    else:
+        content = json.dumps([payload.title, payload.caption, payload.tags[:8]], ensure_ascii=False)
+        key = "legacy:" + hashlib.sha256(content.encode()).hexdigest()
+    lock_account(db, current.id)
+    receipt = db.get(TryonPublication, (current.id, job.id, key), with_for_update=True)
+    if receipt:
+        post_id = receipt.post_id
+        db.commit()
+        post = db.get(Post, post_id)
+        look = db.get(Look, post.look_id)
+        return {"ok": True, "post": post_public(post, current, look, liked=False, favorited=False, comments=0),
+                "look_id": look.id}
     look = _create_look(db, current, job, payload.title)
     look.status = "published"
     post = Post(
@@ -302,6 +318,8 @@ def publish_ai_tryon_result(
         embedding_status="pending",
     )
     db.add(post)
+    db.flush()
+    db.add(TryonPublication(user_id=current.id, job_id=job.id, request_key=key, post_id=post.id))
     db.commit()
     db.refresh(post)
     background.add_task(sync_posts, post.id)
@@ -323,13 +341,14 @@ def save_ai_tryon_draft(
     job = _owned_job(db, current, job_id)
     if job.status != "succeeded" or not job.result_asset_url:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="结果尚未生成完成")
+    lock_account(db, current.id)
     image_url = public_media_url(job.result_asset_url)
     title = payload.title.strip() or f"AI 上手图 · {datetime.now().strftime('%m月%d日')}"
 
     existing = (
         db.query(PostDraft)
         .filter(PostDraft.user_id == current.id, PostDraft.ai_job_id == job.id)
-        .first()
+        .with_for_update().first()
     )
     if existing:
         existing.images = [image_url]

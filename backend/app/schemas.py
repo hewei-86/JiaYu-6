@@ -1,6 +1,6 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, StringConstraints, model_validator
+from pydantic import AfterValidator, BaseModel, Field, StringConstraints, model_validator
 
 
 class DemoLoginRequest(BaseModel):
@@ -21,11 +21,29 @@ class NailDesignIn(BaseModel):
     decor: str = "none"
 
 
+def validate_nail_hands(nails: dict) -> dict:
+    if not isinstance(nails, dict):
+        raise ValueError("nails must be an object")
+    for hand in ("left", "right"):
+        if hand not in nails:
+            continue
+        entries = nails[hand]
+        if not isinstance(entries, list) or any(
+            not isinstance(nail, dict) or ("finish" in nail and not isinstance(nail["finish"], str))
+            for nail in entries
+        ):
+            raise ValueError(f"{hand} must contain a list of nail designs with string finishes")
+    return nails
+
+
+NailHands = Annotated[dict, AfterValidator(validate_nail_hands)]
+
+
 class LookCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     subtitle: str = ""
     shape: str = "almond"
-    nails: dict | None = None
+    nails: NailHands | None = None
     client_key: str | None = Field(default=None, min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_-]+$")
 
 
@@ -43,7 +61,7 @@ class PostCreateRequest(BaseModel):
     title: str = Field(min_length=1, max_length=80)
     caption: str = Field(default="", max_length=1000)
     tags: list[str] = Field(default_factory=list)
-    nails: dict | None = None
+    nails: NailHands | None = None
     images: list[str] = Field(default_factory=list, max_length=9)
 
 
@@ -69,10 +87,19 @@ class AssistantMessageRequest(BaseModel):
     content: str = Field(min_length=1, max_length=1000)
 
 
+def validate_snapshot(snapshot: dict) -> dict:
+    if snapshot.get("nails") is not None:
+        validate_nail_hands(snapshot["nails"])
+    return snapshot
+
+
+LookSnapshot = Annotated[dict, AfterValidator(validate_snapshot)]
+
+
 class TryonJobRequest(BaseModel):
     hand_asset_url: str | None = None
     reference_asset_url: str | None = None
-    look_snapshot: dict = Field(default_factory=dict)
+    look_snapshot: LookSnapshot = Field(default_factory=dict)
     fidelity_settings: dict = Field(default_factory=dict)
 
 
@@ -125,7 +152,7 @@ class AiTryonCreateRequest(BaseModel):
     reference_image: str | None = Field(default=None, min_length=100)
     design_hand: Literal["left", "right"] | None = None
     prompt: str = Field(default="", max_length=800)
-    look_snapshot: dict = Field(default_factory=dict)
+    look_snapshot: LookSnapshot = Field(default_factory=dict)
     shape: str = "almond"
 
     @model_validator(mode="after")
@@ -136,12 +163,14 @@ class AiTryonCreateRequest(BaseModel):
 
 
 class AiTryonPublishRequest(BaseModel):
+    request_key: str | None = Field(default=None, min_length=1, max_length=80)
     title: str = Field(default="AI 一键穿戴", min_length=1, max_length=80)
     caption: str = Field(default="", max_length=1000)
     tags: list[str] = Field(default_factory=list)
 
 
 class PostDraftRequest(BaseModel):
+    client_key: str | None = Field(default=None, min_length=1, max_length=96)
     title: str = Field(default="", max_length=80)
     caption: str = Field(default="", max_length=1000)
     tags: list[str] = Field(default_factory=list)
